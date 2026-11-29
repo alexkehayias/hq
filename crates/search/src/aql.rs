@@ -276,11 +276,19 @@ fn format_parse_error(position: usize, remaining: &str) -> anyhow::Error {
     )
 }
 
+/// Words that have boolean meaning in other query languages but are not
+/// operators in AQL. They cannot be bare search terms either; quote them to
+/// search for the literal word.
+fn is_reserved_word(word: &str) -> bool {
+    ["AND", "OR", "NOT"]
+        .iter()
+        .any(|op| word.eq_ignore_ascii_case(op))
+}
+
 /// A targeted hint for reserved words that are not supported as operators.
 ///
-/// `AND` and `OR` are intentionally not operators: adjacency means AND and
-/// commas mean OR. `NOT` is still a unary operator, but a lone `NOT` is
-/// usually someone searching for the word, so point at quoting.
+/// `AND`, `OR`, and `NOT` are intentionally not operators: adjacency means
+/// AND, commas mean OR, and a `-` prefix means NOT.
 fn reserved_word_hint(text: &str) -> Option<String> {
     let word = text.split_whitespace().next()?;
     if word.eq_ignore_ascii_case("AND") {
@@ -299,8 +307,9 @@ fn reserved_word_hint(text: &str) -> Option<String> {
         )
     } else if word.eq_ignore_ascii_case("NOT") {
         Some(
-            " `NOT` is a reserved operator; quote it as `\"NOT\"` to search for the \
-             word itself."
+            " `NOT` is not a supported operator; prefix the term with `-` to negate \
+             it, e.g. `-status:done`. Quote it as `\"NOT\"` to search for the word \
+             itself."
                 .to_string(),
         )
     } else {
@@ -337,11 +346,9 @@ fn parse_and<'a>(input: &mut &'a str) -> Result<Expr, ErrMode<InputError<&'a str
 }
 
 fn parse_not<'a>(input: &mut &'a str) -> Result<Expr, ErrMode<InputError<&'a str>>> {
-    let negated = opt(alt((literal("-"), tag_no_case("NOT"))))
-        .parse_next(input)?
-        .is_some();
+    let negated = opt(literal("-")).parse_next(input)?.is_some();
     if negated {
-        // `NOT status:done` is equivalent to `-status:done`.
+        // Accept `- status:done` as well as `-status:done`.
         let _ = space0.parse_next(input)?;
     }
     let mut expr = parse_term(input)?;
@@ -449,10 +456,10 @@ fn parse_default_term<'a>(input: &mut &'a str) -> Result<Expr, ErrMode<InputErro
     ))
     .parse_next(input)?;
 
-    // `AND` and `OR` are reserved but not supported as operators. Reject
-    // them so they are not silently treated as search terms; a user who
-    // really means the word can quote it (`"AND"`).
-    if !value.1 && (value.0.eq_ignore_ascii_case("AND") || value.0.eq_ignore_ascii_case("OR")) {
+    // `AND`, `OR`, and `NOT` are reserved but not supported as operators.
+    // Reject them so they are not silently treated as search terms; a user
+    // who really means the word can quote it (`"AND"`).
+    if !value.1 && is_reserved_word(&value.0) {
         return Err(ErrMode::Backtrack(InputError::at(start)));
     }
 
@@ -462,28 +469,6 @@ fn parse_default_term<'a>(input: &mut &'a str) -> Result<Expr, ErrMode<InputErro
         phrase: value.1,
         negated: false,
     })
-}
-
-fn tag_no_case<'a>(
-    tag_str: &'static str,
-) -> impl Parser<&'a str, &'a str, ErrMode<InputError<&'a str>>> {
-    move |input: &mut &'a str| {
-        let len = tag_str.len();
-        let (head, tail) = input.split_at(len.min(input.len()));
-        // Require a word boundary so `ORANGE` and `NOTES` are terms, not
-        // the `OR` / `NOT` operators.
-        let at_boundary = tail
-            .chars()
-            .next()
-            .map(|c| c.is_whitespace() || c == ')')
-            .unwrap_or(true);
-        if head.eq_ignore_ascii_case(tag_str) && at_boundary {
-            *input = tail;
-            Ok(head)
-        } else {
-            Err(ErrMode::Backtrack(InputError::at(*input)))
-        }
-    }
 }
 
 #[cfg(test)]
@@ -835,6 +820,42 @@ mod tests {
     }
 
     #[test]
+    fn test_explicit_not_is_rejected_with_hint() {
+        let message = parse_query("NOT status:done").unwrap_err().to_string();
+        assert!(
+            message.contains("`NOT` is not a supported operator"),
+            "got: {message}"
+        );
+        assert!(
+            message.contains("prefix the term with `-`"),
+            "got: {message}"
+        );
+    }
+
+    #[test]
+    fn test_lone_not_is_rejected_with_hint() {
+        let message = parse_query("NOT").unwrap_err().to_string();
+        assert!(
+            message.contains("`NOT` is not a supported operator"),
+            "got: {message}"
+        );
+    }
+
+    #[test]
+    fn test_dash_negation_still_works() {
+        let result = parse_query("-status:done").unwrap();
+        assert_eq!(
+            result,
+            Expr::Term {
+                field: Some(String::from("status")),
+                value: String::from("done"),
+                phrase: false,
+                negated: true,
+            }
+        );
+    }
+
+    #[test]
     fn test_implicit_and_still_works() {
         let result = parse_query("status:todo deadline:2025-01-01").unwrap();
         assert_eq!(
@@ -858,18 +879,20 @@ mod tests {
 
     #[test]
     fn test_operator_words_are_not_terms() {
-        // `ORANGE` starts with `OR` but is a term; the word-boundary check
-        // keeps it from being split into an operator plus `ANGE`.
-        let result = parse_query("ORANGE").unwrap();
-        assert_eq!(
-            result,
-            Expr::Term {
-                field: None,
-                value: String::from("ORANGE"),
-                phrase: false,
-                negated: false,
-            }
-        );
+        // Words that merely start with a reserved word are ordinary terms.
+        for word in ["ORANGE", "ANDROID", "NOTES"] {
+            let result = parse_query(word).unwrap();
+            assert_eq!(
+                result,
+                Expr::Term {
+                    field: None,
+                    value: word.to_string(),
+                    phrase: false,
+                    negated: false,
+                },
+                "expected `{word}` to parse as a term"
+            );
+        }
     }
 
     #[test]

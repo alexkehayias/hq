@@ -90,10 +90,10 @@ impl SearchTool {
                  deadline, closed, file_name, id, chat_role.\n\n\
                  Syntax: terms separated by spaces are AND-ed; values separated by \
                  commas are OR-ed (`tags:work,urgent`). There are no explicit `AND` / \
-                 `OR` keywords. Prefix with `-` or `NOT` to negate; `field:` matches \
-                 documents that have the field; ranges (`>`, `>=`, `<`, `<=`) work on \
-                 date fields with `YYYY-MM-DD` values. Load a skill for task-, meeting-, \
-                 or note-specific query recipes.",
+                 `OR` / `NOT` keywords. Prefix a term with `-` to negate; `field:` \
+                 matches documents that have the field; ranges (`>`, `>=`, `<`, `<=`) \
+                 work on date fields with `YYYY-MM-DD` values. Load a skill for task-, \
+                 meeting-, or note-specific query recipes.",
             ),
             parameters: Parameters {
                 r#type: String::from("object"),
