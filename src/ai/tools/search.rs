@@ -84,15 +84,16 @@ impl SearchTool {
                 "Search the user's notes, meetings, tasks, and chat history with AQL. \
                  Examples: `meeting`, `title:rust`, `type:meeting tags:standup`, \
                  `type:task status:todo deadline:<=2025-01-31`, `-status:done`, \
-                 `title:\"rust programming\"`, `status:done OR status:canceled`.\n\n\
+                 `title:\"rust programming\"`, `status:done,canceled`.\n\n\
                  Fields: title, body, tags, status (alias `todo`), category (alias \
                  `project`), type (note|task|meeting|heading|chat), date, scheduled, \
                  deadline, closed, file_name, id, chat_role.\n\n\
-                 Syntax: space-separated terms are AND-ed; comma-separated values are \
-                 OR-ed (`tags:work,urgent`); prefix with `-` or `NOT` to negate; \
-                 `field:` matches documents that have the field; ranges (`>`, `>=`, \
-                 `<`, `<=`) work on date fields with `YYYY-MM-DD` values. Load a skill \
-                 for task-, meeting-, or note-specific query recipes.",
+                 Syntax: terms separated by spaces are AND-ed; values separated by \
+                 commas are OR-ed (`tags:work,urgent`). There are no explicit `AND` / \
+                 `OR` keywords. Prefix with `-` or `NOT` to negate; `field:` matches \
+                 documents that have the field; ranges (`>`, `>=`, `<`, `<=`) work on \
+                 date fields with `YYYY-MM-DD` values. Load a skill for task-, meeting-, \
+                 or note-specific query recipes.",
             ),
             parameters: Parameters {
                 r#type: String::from("object"),

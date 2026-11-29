@@ -128,9 +128,12 @@ Searching the index uses AQL (Alex Query Language) which is roughly `orgql` synt
 | Repeated Field  | `tags:work tags:urgent`    | Repeating a field is AND-ed                            |
 | Default Term    | `hello world`              | Searches the title and body fields                     |
 | Negation        | `-title:rust` / `NOT title:rust` | Negates any term                                |
-| Boolean         | `status:done OR status:canceled` | `AND` binds tighter than `OR`                   |
 | Field Exists    | `deadline:`                | Matches documents that have a value in the field       |
 | Range           | `date:>2025-01-01`         | Operations supported `>`, `>=`, `<`, `<=` on date fields |
+
+There are no explicit `AND` / `OR` keywords. Terms separated by spaces are
+AND-ed; values separated by commas are OR-ed. To search for the literal word
+`AND` or `OR`, quote it (`"AND"`).
 
 ### Fields
 

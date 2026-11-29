@@ -106,12 +106,20 @@ pub fn parse_query(input: &str) -> anyhow::Result<Expr> {
     let trailing = rest.trim_start();
     if !trailing.is_empty() {
         let position = trimmed.len().saturating_sub(trailing.len());
-        anyhow::bail!(
-            "unexpected input at position {position} near `{}`. Check for unbalanced \
-             quotes or unsupported characters such as parentheses. A query is a list of \
-             space-separated terms, optionally joined with `AND` / `OR`.",
-            preview(trailing)
-        );
+        let message = match reserved_word_hint(trailing) {
+            Some(hint) => format!(
+                "unexpected input at position {position} near `{}`.{hint}",
+                preview(trailing)
+            ),
+            None => format!(
+                "unexpected input at position {position} near `{}`. A query is a list of \
+                 space-separated terms (implicitly AND-ed); comma-separated values are \
+                 OR-ed. Check for unbalanced quotes or unsupported characters such as \
+                 parentheses.",
+                preview(trailing)
+            ),
+        };
+        anyhow::bail!("{message}");
     }
 
     Ok(expr)
@@ -258,23 +266,7 @@ fn format_parse_error(position: usize, remaining: &str) -> anyhow::Error {
     } else {
         format!("near `{}`", preview(remaining))
     };
-    // `AND`, `OR`, and `NOT` are reserved. A lone one is a common way to
-    // search for the literal word, so point at quoting.
-    let reserved_hint = remaining
-        .split_whitespace()
-        .next()
-        .filter(|word| {
-            ["AND", "OR", "NOT"]
-                .iter()
-                .any(|op| word.eq_ignore_ascii_case(op))
-        })
-        .map(|word| {
-            format!(
-                " `{word}` is a reserved operator; quote it as `\"{word}\"` to \
-                 search for the word itself."
-            )
-        })
-        .unwrap_or_default();
+    let reserved_hint = reserved_word_hint(remaining).unwrap_or_default();
 
     anyhow::anyhow!(
         "failed to parse query at position {position} ({near}). Expected a term \
@@ -284,50 +276,49 @@ fn format_parse_error(position: usize, remaining: &str) -> anyhow::Error {
     )
 }
 
-fn parse_expr<'a>(input: &mut &'a str) -> Result<Expr, ErrMode<InputError<&'a str>>> {
-    parse_or(input)
-}
-
-fn parse_or<'a>(input: &mut &'a str) -> Result<Expr, ErrMode<InputError<&'a str>>> {
-    let mut lhs = parse_and(input)?;
-
-    loop {
-        // Peek for `OR` without consuming anything on failure.
-        let Ok((rest, _)) = preceded(space0, tag_no_case("OR")).parse_peek(*input) else {
-            break;
-        };
-        *input = rest;
-        let _ = space0.parse_next(input)?;
-        let rhs = parse_and(input)?;
-        lhs = Expr::Or(Box::new(lhs), Box::new(rhs));
+/// A targeted hint for reserved words that are not supported as operators.
+///
+/// `AND` and `OR` are intentionally not operators: adjacency means AND and
+/// commas mean OR. `NOT` is still a unary operator, but a lone `NOT` is
+/// usually someone searching for the word, so point at quoting.
+fn reserved_word_hint(text: &str) -> Option<String> {
+    let word = text.split_whitespace().next()?;
+    if word.eq_ignore_ascii_case("AND") {
+        Some(
+            " `AND` is not a supported operator; separate terms with spaces to AND \
+             them, e.g. `type:task status:todo`. Quote it as `\"AND\"` to search for \
+             the word itself."
+                .to_string(),
+        )
+    } else if word.eq_ignore_ascii_case("OR") {
+        Some(
+            " `OR` is not a supported operator; separate values with commas to OR \
+             them, e.g. `tags:work,urgent`. Quote it as `\"OR\"` to search for the \
+             word itself."
+                .to_string(),
+        )
+    } else if word.eq_ignore_ascii_case("NOT") {
+        Some(
+            " `NOT` is a reserved operator; quote it as `\"NOT\"` to search for the \
+             word itself."
+                .to_string(),
+        )
+    } else {
+        None
     }
-
-    Ok(lhs)
 }
 
+fn parse_expr<'a>(input: &mut &'a str) -> Result<Expr, ErrMode<InputError<&'a str>>> {
+    parse_and(input)
+}
+
+/// Implicit AND: adjacent terms are AND-ed together. There is no explicit
+/// `AND` operator; a bare `AND` is rejected by [`parse_default_term`] and
+/// reported by [`reserved_word_hint`].
 fn parse_and<'a>(input: &mut &'a str) -> Result<Expr, ErrMode<InputError<&'a str>>> {
     let mut lhs = parse_not(input)?;
 
     loop {
-        // Explicit `AND` between operands.
-        if let Ok((rest, _)) = preceded(space0, tag_no_case("AND")).parse_peek(*input) {
-            *input = rest;
-            let _ = space0.parse_next(input)?;
-            let rhs = parse_not(input)?;
-            lhs = Expr::And(Box::new(lhs), Box::new(rhs));
-            continue;
-        }
-
-        // Stop before an explicit `OR` so `parse_or` can build the
-        // lower-precedence node.
-        if preceded(space0, tag_no_case("OR"))
-            .parse_peek(*input)
-            .is_ok()
-        {
-            break;
-        }
-
-        // Implicit AND: skip whitespace, then parse another term.
         let before_whitespace = *input;
         let _ = space0.parse_next(input)?;
         if input.is_empty() {
@@ -458,9 +449,9 @@ fn parse_default_term<'a>(input: &mut &'a str) -> Result<Expr, ErrMode<InputErro
     ))
     .parse_next(input)?;
 
-    // `AND` and `OR` are operators, not search terms. Reject them here so
-    // the combinators above can see them; a user who really means the word
-    // can quote it (`"AND"`).
+    // `AND` and `OR` are reserved but not supported as operators. Reject
+    // them so they are not silently treated as search terms; a user who
+    // really means the word can quote it (`"AND"`).
     if !value.1 && (value.0.eq_ignore_ascii_case("AND") || value.0.eq_ignore_ascii_case("OR")) {
         return Err(ErrMode::Backtrack(InputError::at(start)));
     }
@@ -796,8 +787,56 @@ mod tests {
     }
 
     #[test]
-    fn test_explicit_and() {
-        let result = parse_query("status:todo AND deadline:2025-01-01").unwrap();
+    fn test_explicit_and_is_rejected_with_hint() {
+        let message = parse_query("status:todo AND deadline:2025-01-01")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains("`AND` is not a supported operator"),
+            "got: {message}"
+        );
+        assert!(
+            message.contains("separate terms with spaces"),
+            "got: {message}"
+        );
+    }
+
+    #[test]
+    fn test_explicit_or_is_rejected_with_hint() {
+        let message = parse_query("status:done OR status:canceled")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains("`OR` is not a supported operator"),
+            "got: {message}"
+        );
+        assert!(
+            message.contains("separate values with commas"),
+            "got: {message}"
+        );
+    }
+
+    #[test]
+    fn test_lone_and_is_rejected_with_hint() {
+        let message = parse_query("AND").unwrap_err().to_string();
+        assert!(
+            message.contains("`AND` is not a supported operator"),
+            "got: {message}"
+        );
+    }
+
+    #[test]
+    fn test_lone_or_is_rejected_with_hint() {
+        let message = parse_query("OR").unwrap_err().to_string();
+        assert!(
+            message.contains("`OR` is not a supported operator"),
+            "got: {message}"
+        );
+    }
+
+    #[test]
+    fn test_implicit_and_still_works() {
+        let result = parse_query("status:todo deadline:2025-01-01").unwrap();
         assert_eq!(
             result,
             Expr::And(
@@ -815,65 +854,6 @@ mod tests {
                 }),
             )
         );
-    }
-
-    #[test]
-    fn test_explicit_or() {
-        let result = parse_query("status:done OR status:canceled").unwrap();
-        assert_eq!(
-            result,
-            Expr::Or(
-                Box::new(Expr::Term {
-                    field: Some(String::from("status")),
-                    value: String::from("done"),
-                    phrase: false,
-                    negated: false,
-                }),
-                Box::new(Expr::Term {
-                    field: Some(String::from("status")),
-                    value: String::from("canceled"),
-                    phrase: false,
-                    negated: false,
-                }),
-            )
-        );
-    }
-
-    #[test]
-    fn test_and_binds_tighter_than_or() {
-        let result = parse_query("a OR b AND c").unwrap();
-        assert_eq!(
-            result,
-            Expr::Or(
-                Box::new(Expr::Term {
-                    field: None,
-                    value: String::from("a"),
-                    phrase: false,
-                    negated: false,
-                }),
-                Box::new(Expr::And(
-                    Box::new(Expr::Term {
-                        field: None,
-                        value: String::from("b"),
-                        phrase: false,
-                        negated: false,
-                    }),
-                    Box::new(Expr::Term {
-                        field: None,
-                        value: String::from("c"),
-                        phrase: false,
-                        negated: false,
-                    }),
-                )),
-            )
-        );
-    }
-
-    #[test]
-    fn test_lone_operator_is_rejected_with_quote_hint() {
-        let message = parse_query("AND").unwrap_err().to_string();
-        assert!(message.contains("reserved operator"), "got: {message}");
-        assert!(message.contains("\"AND\""), "got: {message}");
     }
 
     #[test]
