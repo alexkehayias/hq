@@ -2,6 +2,7 @@ import '/components/hq-file-tree.js';
 import '/components/hq-icon.js';
 import '/components/hq-nav-rail.js';
 import '/components/hq-terminal.js';
+import ApprovalPrompt from './approval-prompt.js';
 import AttachmentBubble from './attachment-bubble.js';
 import MessageBubble from './message-bubble.js';
 
@@ -1129,8 +1130,45 @@ document.addEventListener('DOMContentLoaded', () => {
   // Tracks the active resume stream so a new one replaces any previous.
   let activeResumeStream = null;
 
+  // Approval prompts keyed by approval id, so a later `approval_resolved`
+  // event can settle the prompt that's already on screen.
+  const approvalPrompts = new Map();
+
+  // Render approval events. Returns true when the payload was one, so the
+  // caller skips the normal chat-delta handling.
+  const handleApprovalEvent = (parsed) => {
+    if (parsed.type === 'approval_request') {
+      if (!approvalPrompts.has(parsed.id)) {
+        const prompt = new ApprovalPrompt();
+        prompt.setAttribute('approval-id', parsed.id);
+        prompt.setAttribute('session-id', sessionId);
+        prompt.setAttribute('reason', parsed.reason || '');
+        prompt.setAttribute(
+          'tool-calls',
+          JSON.stringify(parsed.tool_calls || []),
+        );
+        document.getElementById('chat-display').prepend(prompt);
+        approvalPrompts.set(parsed.id, prompt);
+        scrollToBottom();
+      }
+      return true;
+    }
+    if (parsed.type === 'approval_resolved') {
+      const prompt = approvalPrompts.get(parsed.id);
+      if (prompt) {
+        prompt.setAttribute(
+          'resolved',
+          parsed.approved ? 'approved' : 'denied',
+        );
+      }
+      return true;
+    }
+    return false;
+  };
+
   // Apply a streamed delta to an assistant bubble, accumulating content.
   const applyDelta = (bubble, accum, parsed) => {
+    if (handleApprovalEvent(parsed)) return;
     const choice = parsed.choices?.[0];
     if (!choice) return;
     const content = choice.delta?.content;

@@ -21,6 +21,7 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use uuid::Uuid;
 
+use super::approval::{self, ApiApprovalHandler};
 use super::db::{chat_session_count, chat_session_list};
 use super::stream::{self, SessionStream};
 use super::terminal::{terminal_cwd_handler, terminal_handler};
@@ -712,6 +713,14 @@ async fn chat_handler(
         .clone();
     let stream = stream::register(&streams, &session_id);
 
+    // Approval prompts are answered through a separate request, so the
+    // registry lives in shared state rather than on the turn.
+    let approvals = state
+        .read()
+        .expect("Unable to read share state")
+        .approvals
+        .clone();
+
     // Forward model chunks into the resumable stream. This task owns `finish()`
     // so the terminal event can never precede the last buffered chunk (all `tx`
     // clones drop only after the turn task below ends).
@@ -812,6 +821,11 @@ async fn chat_handler(
         .workspace_path(&workspace_path)
         .tools(all_tools)
         .streaming(tx.clone())
+        .approval(Box::new(ApiApprovalHandler::new(
+            session_id.clone(),
+            tx.clone(),
+            approvals,
+        )))
         .middleware(vec![
             Box::new(InfiniteLoopDetector::new(3)),
             Box::new(ToolSecurityMiddleware::default()),
@@ -908,6 +922,7 @@ pub fn router() -> Router<SharedState> {
         .route("/", post(chat_handler))
         .route("/{id}", get(chat_session))
         .route("/{id}/stream", get(chat_stream_handler))
+        .route("/{id}/approval", post(approval::answer_approval))
         .route(
             "/{id}/terminal",
             get(terminal_cwd_handler).post(terminal_handler),

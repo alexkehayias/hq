@@ -70,6 +70,14 @@ pub struct ChatTranscriptResponse {
 }
 
 #[derive(Deserialize)]
+pub struct ApprovalAnswer {
+    /// Id from the `approval_request` stream event.
+    pub approval_id: String,
+    /// Whether the flagged tool calls may run.
+    pub approved: bool,
+}
+
+#[derive(Deserialize)]
 pub struct ChatStreamQuery {
     /// Resume cursor: replay buffered events with a greater id. Used when the
     /// browser has no `Last-Event-ID` (e.g. after a full page reload).
