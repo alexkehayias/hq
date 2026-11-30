@@ -1,0 +1,206 @@
+//! Pauses a chat turn for user approval of tool calls flagged by middleware.
+//!
+//! The chat loop awaits [`ApiApprovalHandler::request_approval`], which
+//! publishes an `approval_request` event on the session stream and waits for
+//! the client to POST an answer. Pending approvals live only in memory, so a
+//! server restart drops any unanswered prompt.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock};
+
+use async_trait::async_trait;
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use serde_json::json;
+use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
+
+use super::public::ApprovalAnswer;
+use crate::public::ApiError;
+use crate::state::AppState;
+use hq::ai::chat::{ToolApproval, ToolApprovalHandler, ToolApprovalRequest};
+
+type SharedState = Arc<RwLock<AppState>>;
+
+/// An approval prompt waiting for the client's answer.
+pub struct PendingApproval {
+    session_id: String,
+    responder: oneshot::Sender<ToolApproval>,
+}
+
+/// In-memory map of approval id -> pending prompt.
+pub type ApprovalRegistry = Arc<Mutex<HashMap<String, PendingApproval>>>;
+
+/// Publishes approval prompts to a chat session's stream and waits for the
+/// answer.
+pub struct ApiApprovalHandler {
+    session_id: String,
+    tx: mpsc::UnboundedSender<String>,
+    approvals: ApprovalRegistry,
+}
+
+impl ApiApprovalHandler {
+    pub fn new(
+        session_id: String,
+        tx: mpsc::UnboundedSender<String>,
+        approvals: ApprovalRegistry,
+    ) -> Self {
+        Self {
+            session_id,
+            tx,
+            approvals,
+        }
+    }
+}
+
+#[async_trait]
+impl ToolApprovalHandler for ApiApprovalHandler {
+    async fn request_approval(&self, request: ToolApprovalRequest) -> ToolApproval {
+        let id = Uuid::new_v4().to_string();
+        let (responder, response) = oneshot::channel();
+
+        self.approvals
+            .lock()
+            .expect("approval registry poisoned")
+            .insert(
+                id.clone(),
+                PendingApproval {
+                    session_id: self.session_id.clone(),
+                    responder,
+                },
+            );
+
+        // Goes through the model's chunk channel so the prompt is ordered
+        // after the tool call it refers to, and is buffered for reconnects.
+        let _ = self.tx.send(
+            json!({
+                "type": "approval_request",
+                "id": id,
+                "reason": request.reason,
+                "tool_calls": request.tool_calls,
+            })
+            .to_string(),
+        );
+
+        let decision = response.await.unwrap_or(ToolApproval::Deny);
+
+        // Tell clients replaying the stream that the prompt is settled, so a
+        // reload doesn't render a stale prompt.
+        let _ = self.tx.send(
+            json!({
+                "type": "approval_resolved",
+                "id": id,
+                "approved": decision == ToolApproval::Approve,
+            })
+            .to_string(),
+        );
+
+        decision
+    }
+}
+
+/// Answer a pending approval prompt.
+pub async fn answer_approval(
+    State(state): State<SharedState>,
+    Path(session_id): Path<String>,
+    Json(payload): Json<ApprovalAnswer>,
+) -> Result<StatusCode, ApiError> {
+    let approvals = state
+        .read()
+        .expect("Unable to read share state")
+        .approvals
+        .clone();
+
+    let pending = {
+        let mut map = approvals.lock().expect("approval registry poisoned");
+        match map.get(&payload.approval_id) {
+            Some(pending) if pending.session_id == session_id => map.remove(&payload.approval_id),
+            _ => None,
+        }
+    };
+
+    let Some(pending) = pending else {
+        return Ok(StatusCode::NOT_FOUND);
+    };
+
+    let decision = if payload.approved {
+        ToolApproval::Approve
+    } else {
+        ToolApproval::Deny
+    };
+    // The receiver is gone if the turn already ended; that's harmless.
+    let _ = pending.responder.send(decision);
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn publishes_request_and_returns_the_answer() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let approvals = ApprovalRegistry::default();
+        let handler = ApiApprovalHandler::new("session".to_string(), tx, approvals.clone());
+
+        let turn = tokio::spawn(async move {
+            handler
+                .request_approval(ToolApprovalRequest {
+                    tool_calls: Vec::new(),
+                    reason: "needs approval".to_string(),
+                })
+                .await
+        });
+
+        let request: serde_json::Value =
+            serde_json::from_str(&rx.recv().await.expect("request event")).unwrap();
+        assert_eq!(request["type"], "approval_request");
+        assert_eq!(request["reason"], "needs approval");
+
+        let id = request["id"].as_str().expect("approval id").to_string();
+        let pending = approvals
+            .lock()
+            .expect("approval registry poisoned")
+            .remove(&id)
+            .expect("pending approval");
+        pending
+            .responder
+            .send(ToolApproval::Approve)
+            .expect("answer approval");
+
+        assert_eq!(turn.await.expect("turn task"), ToolApproval::Approve);
+
+        let resolved: serde_json::Value =
+            serde_json::from_str(&rx.recv().await.expect("resolved event")).unwrap();
+        assert_eq!(resolved["type"], "approval_resolved");
+        assert_eq!(resolved["approved"], true);
+    }
+
+    #[tokio::test]
+    async fn dropped_responder_denies() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let approvals = ApprovalRegistry::default();
+        let handler = ApiApprovalHandler::new("session".to_string(), tx, approvals.clone());
+
+        let turn = tokio::spawn(async move {
+            handler
+                .request_approval(ToolApprovalRequest {
+                    tool_calls: Vec::new(),
+                    reason: "needs approval".to_string(),
+                })
+                .await
+        });
+
+        // Drop the pending entry without answering, as a restart or a
+        // cancelled turn would.
+        let _ = rx.recv().await.expect("request event");
+        approvals
+            .lock()
+            .expect("approval registry poisoned")
+            .clear();
+
+        assert_eq!(turn.await.expect("turn task"), ToolApproval::Deny);
+    }
+}

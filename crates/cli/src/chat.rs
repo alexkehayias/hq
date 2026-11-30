@@ -1,9 +1,12 @@
+use std::io::{self, Write};
+
 use anyhow::Result;
 use rustyline::DefaultEditor;
 use rustyline::error::ReadlineError;
 
 use hq::ai::chat::{
-    ChatBuilder, InfiniteLoopDetector, InvisibleCharFilter, ToolSecurityMiddleware,
+    ChatBuilder, InfiniteLoopDetector, InvisibleCharFilter, ToolApproval, ToolApprovalHandler,
+    ToolApprovalRequest, ToolSecurityMiddleware,
 };
 use hq::ai::tools::{
     CalendarTool, DateTimeTool, DecisionTool, EmailUnreadTool, MeetingSearchTool, NoteSearchTool,
@@ -12,6 +15,35 @@ use hq::ai::tools::{
 use hq::core::db::async_db;
 use hq::core::markdown_render;
 use hq::openai::{BoxedToolCall, Message, Role};
+
+/// Asks for approval on stdin, so the interactive CLI can run tool calls that
+/// middleware flagged instead of hard-rejecting them.
+struct StdinApprovalHandler;
+
+#[async_trait::async_trait]
+impl ToolApprovalHandler for StdinApprovalHandler {
+    async fn request_approval(&self, request: ToolApprovalRequest) -> ToolApproval {
+        println!("\nApproval required: {}", request.reason);
+        for call in &request.tool_calls {
+            println!("  {} {}", call.function.name, call.function.arguments);
+        }
+        print!("Run these tool calls? [y/N] ");
+        let _ = io::stdout().flush();
+
+        let answer = tokio::task::spawn_blocking(|| {
+            let mut line = String::new();
+            io::stdin().read_line(&mut line).map(|_| line)
+        })
+        .await;
+
+        match answer {
+            Ok(Ok(line)) if matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") => {
+                ToolApproval::Approve
+            }
+            _ => ToolApproval::Deny,
+        }
+    }
+}
 
 pub async fn run(
     vec_db_path: &str,
@@ -84,6 +116,7 @@ pub async fn run(
             Box::new(ToolSecurityMiddleware::default()),
             Box::new(InvisibleCharFilter),
         ])
+        .approval(Box::new(StdinApprovalHandler))
         .build();
 
     loop {
