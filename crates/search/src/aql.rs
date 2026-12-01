@@ -1,3 +1,5 @@
+use std::fmt;
+
 use winnow::ascii::space0;
 use winnow::combinator::*;
 use winnow::error::{ErrMode, InputError};
@@ -26,7 +28,12 @@ pub const VALID_FIELDS: &[&str] = &[
 /// User-facing aliases and the canonical field they resolve to. The parser
 /// applies these before validation, so validation only ever sees canonical
 /// names.
-pub const FIELD_ALIASES: &[(&str, &str)] = &[("project", "category"), ("todo", "status")];
+pub const FIELD_ALIASES: &[(&str, &str)] = &[
+    ("project", "category"),
+    ("todo", "status"),
+    ("tag", "tags"),
+    ("due", "deadline"),
+];
 
 /// Fields that hold dates. Range queries are only meaningful on these, and
 /// their values must be `YYYY-MM-DD`.
@@ -74,7 +81,63 @@ fn resolve_field_alias(field: &str) -> &str {
     match field {
         "project" => "category",
         "todo" => "status",
+        "tag" => "tags",
+        "due" => "deadline",
         _ => field,
+    }
+}
+
+/// A canonical, human-readable rendering of a parsed query.
+///
+/// This is not valid AQL input (there are no `AND`/`OR` keywords); it is
+/// meant for diagnostics such as "Parsed as: And(type:task, status:todo)".
+impl fmt::Display for Expr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Expr::Term {
+                field,
+                value,
+                phrase,
+                negated,
+            } => {
+                if *negated {
+                    write!(f, "-")?;
+                }
+                if let Some(field) = field {
+                    write!(f, "{field}:")?;
+                }
+                if *phrase {
+                    write!(f, "\"{value}\"")
+                } else {
+                    write!(f, "{value}")
+                }
+            }
+            Expr::Range {
+                field,
+                op,
+                value,
+                negated,
+            } => {
+                if *negated {
+                    write!(f, "-")?;
+                }
+                let op = match op {
+                    RangeOp::Lt => "<",
+                    RangeOp::Lte => "<=",
+                    RangeOp::Gt => ">",
+                    RangeOp::Gte => ">=",
+                };
+                write!(f, "{field}:{op}{value}")
+            }
+            Expr::FieldExists { field, negated } => {
+                if *negated {
+                    write!(f, "-")?;
+                }
+                write!(f, "{field}:")
+            }
+            Expr::And(left, right) => write!(f, "And({left}, {right})"),
+            Expr::Or(left, right) => write!(f, "Or({left}, {right})"),
+        }
     }
 }
 
@@ -661,6 +724,53 @@ mod tests {
                 phrase: false,
                 negated: false
             }
+        );
+    }
+
+    #[test]
+    fn test_field_alias_tag_resolves_to_tags() {
+        let result = parse_query("tag:work").unwrap();
+        assert_eq!(
+            result,
+            Expr::Term {
+                field: Some(String::from("tags")),
+                value: String::from("work"),
+                phrase: false,
+                negated: false
+            }
+        );
+    }
+
+    #[test]
+    fn test_field_alias_due_resolves_to_deadline() {
+        let result = parse_query("due:2025-01-31").unwrap();
+        assert_eq!(
+            result,
+            Expr::Term {
+                field: Some(String::from("deadline")),
+                value: String::from("2025-01-31"),
+                phrase: false,
+                negated: false
+            }
+        );
+    }
+
+    #[test]
+    fn test_display_renders_canonical_query() {
+        let expr =
+            parse_query("type:task status:todo,next -status:done deadline:<=2025-01-31").unwrap();
+        assert_eq!(
+            expr.to_string(),
+            "And(And(And(type:task, Or(status:todo, status:next)), -status:done), deadline:<=2025-01-31)"
+        );
+    }
+
+    #[test]
+    fn test_display_renders_phrase_and_field_exists() {
+        let expr = parse_query("title:\"rust programming\" deadline:").unwrap();
+        assert_eq!(
+            expr.to_string(),
+            "And(title:\"rust programming\", deadline:)"
         );
     }
 

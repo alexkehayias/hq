@@ -60,7 +60,7 @@ impl ToolCall for SearchTool {
         .await
         .map_err(|e| Error::from(RecoverableToolError::new(&format!("Search failed: {e}"))))?;
 
-        Ok(format_results(&results))
+        Ok(format_results(&results, &query))
     }
 
     fn function_name(&self) -> String {
@@ -81,19 +81,28 @@ impl SearchTool {
         let function = Function {
             name: Self::NAME.to_string(),
             description: String::from(
-                "Search the user's notes, meetings, tasks, and chat history with AQL. \
-                 Examples: `meeting`, `title:rust`, `type:meeting tags:standup`, \
-                 `type:task status:todo deadline:<=2025-01-31`, `-status:done`, \
-                 `title:\"rust programming\"`, `status:done,canceled`.\n\n\
-                 Fields: title, body, tags, status (alias `todo`), category (alias \
-                 `project`), type (note|task|meeting|heading|chat), date, scheduled, \
-                 deadline, closed, file_name, id, chat_role.\n\n\
-                 Syntax: terms separated by spaces are AND-ed; values separated by \
-                 commas are OR-ed (`tags:work,urgent`). There are no explicit `AND` / \
-                 `OR` / `NOT` keywords. Prefix a term with `-` to negate; `field:` \
-                 matches documents that have the field; ranges (`>`, `>=`, `<`, `<=`) \
-                 work on date fields with `YYYY-MM-DD` values. Load a skill for task-, \
-                 meeting-, or note-specific query recipes.",
+                r#"Search the user's notes, meetings, tasks, and chat history.
+
+Translate the user's request into AQL terms; do not pass a full sentence. AQL has no relative dates: resolve "last week", "tomorrow", etc. with the `datetime` tool first and pass YYYY-MM-DD. Use `web_search` for the public web; this tool searches the user's own data.
+
+Syntax (no AND/OR/NOT keywords):
+  term               search title and body
+  field:value        fielded term
+  field:a,b          OR values of one field
+  a b                AND terms
+  -term              exclude
+  field:             field is present
+  date:>=2025-01-01  date range
+
+Fields: title, body, tags (alias `tag`), status (todo|next|waiting|done|canceled|someday; alias `todo`), category (alias `project`), type (note|task|meeting|heading|chat), date, scheduled, deadline (alias `due`), closed, file_name, id, chat_role.
+
+Recipes:
+  meetings    type:meeting date:>=2025-01-01
+  open tasks  type:task status:todo,next -status:done,canceled
+  notes       type:note -tags:project
+  chat        type:chat
+
+Comma OR works only within one field. For OR across different fields, run separate searches and combine the results. Load a skill for more task, meeting, or note recipes."#,
             ),
             parameters: Parameters {
                 r#type: String::from("object"),
@@ -101,7 +110,9 @@ impl SearchTool {
                     query: Property {
                         r#type: String::from("string"),
                         description: String::from(
-                            "The AQL query. Use fielded terms like `type:task status:todo` \
+                            "The AQL query. Translate the request into terms; do not pass \
+                             a full sentence. Resolve relative dates with the `datetime` \
+                             tool first. Use fielded terms like `type:task status:todo` \
                              or a plain phrase like `quarterly review`.",
                         ),
                         r#enum: None,
@@ -121,15 +132,25 @@ impl SearchTool {
     }
 }
 
-fn format_results(results: &[SearchResult]) -> String {
+fn format_results(results: &[SearchResult], query: &aql::Expr) -> String {
     if results.is_empty() {
-        return "No results found.".to_string();
+        return format!(
+            "No results found.\nParsed as: {query}\nHint: try a broader term or check \
+             the field name."
+        );
     }
-    results
+
+    let header = match results.len() {
+        1 => "Found 1 result.".to_string(),
+        n => format!("Found {n} results."),
+    };
+    let body = results
         .iter()
         .map(format_result)
         .collect::<Vec<_>>()
-        .join("\n\n")
+        .join("\n\n");
+
+    format!("{header}\n\n{body}")
 }
 
 fn format_result(result: &SearchResult) -> String {
@@ -240,6 +261,7 @@ mod tests {
             .await
             .expect("search should succeed");
 
+        assert!(output.contains("Found 1 result."));
         assert!(output.contains("## Complete project report"));
         assert!(output.contains("id: note-123"));
         assert!(output.contains("type: task"));
@@ -256,7 +278,9 @@ mod tests {
             .await
             .expect("search should succeed");
 
-        assert_eq!(output, "No results found.");
+        assert!(output.contains("No results found."));
+        assert!(output.contains("Parsed as: nonexistentterm123"));
+        assert!(output.contains("Hint:"));
     }
 
     #[tokio::test]

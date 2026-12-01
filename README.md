@@ -133,14 +133,19 @@ Searching the index uses AQL (Alex Query Language) which is roughly `orgql` synt
 
 There are no explicit `AND` / `OR` / `NOT` keywords. Terms separated by
 spaces are AND-ed; values separated by commas are OR-ed; prefix a term with
-`-` to negate it. To search for the literal word `AND`, `OR`, or `NOT`, quote
-it (`"AND"`).
+`-` to negate it. Comma OR works only within one field — for OR across
+different fields, run separate searches. To search for the literal word
+`AND`, `OR`, or `NOT`, quote it (`"AND"`).
 
 ### Fields
 
-`title`, `body`, `tags`, `status` (alias `todo`), `category` (alias
-`project`), `type` (`note`, `task`, `meeting`, `heading`, `chat`), `date`,
-`scheduled`, `deadline`, `closed`, `file_name`, `id`, `chat_role`.
+`title`, `body`, `tags` (alias `tag`), `status` (alias `todo`), `category`
+(alias `project`), `type` (`note`, `task`, `meeting`, `heading`, `chat`),
+`date`, `scheduled`, `deadline` (alias `due`), `closed`, `file_name`, `id`,
+`chat_role`.
+
+Task statuses are `todo`, `next`, `waiting`, `done`, `canceled`, and
+`someday`.
 
 Queries are validated before they run: unknown fields, invalid `type`
 values, ranges on non-date fields, and malformed `YYYY-MM-DD` dates produce
