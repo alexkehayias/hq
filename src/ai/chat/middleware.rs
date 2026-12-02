@@ -190,14 +190,36 @@ pub struct ToolSecurityMiddleware {
 /// steer the agent into spawning a loop that acts on the user's data, or
 /// into deleting a loop the user relies on.
 fn untrusted_data_tools() -> Vec<String> {
+    let mut tools = external_content_tools();
+    tools.push("search_notes".to_string());
+    tools.push("search_meetings".to_string());
+    tools.push("get_calendar_events".to_string());
+    tools
+}
+
+/// Tools that read untrusted content from outside the user's own notes:
+/// web pages, search results, and email.
+fn external_content_tools() -> Vec<String> {
+    let mut tools = vec!["view_website".to_string(), "web_search".to_string()];
+    tools.extend(untrusted_email_tools());
+    tools
+}
+
+/// Tools that read email content.
+///
+/// Includes the Gmail MCP read tools, whose names are prefixed with the
+/// `gmail` server name by [`crate::mcp::McpTool`].
+fn untrusted_email_tools() -> Vec<String> {
     [
-        "view_website",
-        "web_search",
         "get_unread_emails",
         "search_emails",
-        "search_notes",
-        "search_meetings",
-        "get_calendar_events",
+        "gmail_search_threads",
+        "gmail_get_thread",
+        "gmail_get_message",
+        "gmail_list_drafts",
+        "gmail_get_draft",
+        "gmail_list_labels",
+        "gmail_list_filters",
     ]
     .iter()
     .map(|name| name.to_string())
@@ -236,23 +258,13 @@ pub fn default_tool_security_rules() -> Vec<ToolCallRule> {
         // where it becomes trusted instructions in future sessions.
         ToolCallRule {
             target: "save_skill".to_string(),
-            blocked_after: vec![
-                "view_website".to_string(),
-                "web_search".to_string(),
-                "get_unread_emails".to_string(),
-                "search_emails".to_string(),
-            ],
+            blocked_after: external_content_tools(),
         },
         // Don't let a webpage or email steer the agent into pushing
         // a notification to the user's devices (phishing).
         ToolCallRule {
             target: "notify".to_string(),
-            blocked_after: vec![
-                "view_website".to_string(),
-                "web_search".to_string(),
-                "get_unread_emails".to_string(),
-                "search_emails".to_string(),
-            ],
+            blocked_after: external_content_tools(),
         },
         // Don't let email/calendar content steer the agent into
         // fetching an arbitrary URL. Notes and meeting search are
@@ -261,11 +273,11 @@ pub fn default_tool_security_rules() -> Vec<ToolCallRule> {
         // agent to follow.
         ToolCallRule {
             target: "view_website".to_string(),
-            blocked_after: vec![
-                "get_unread_emails".to_string(),
-                "search_emails".to_string(),
-                "get_calendar_events".to_string(),
-            ],
+            blocked_after: {
+                let mut tools = untrusted_email_tools();
+                tools.push("get_calendar_events".to_string());
+                tools
+            },
         },
         // Don't let untrusted content spawn, inspect, or tear down
         // persistent loops. A loop runs autonomously across restarts,
@@ -838,6 +850,38 @@ mod tests {
         assert!(
             matches!(action, MiddlewareAction::Reject(_)),
             "Expected Reject for save_skill after web_search, got {action:?}",
+        );
+    }
+
+    #[tokio::test]
+    async fn test_security_rejects_persistent_actions_after_gmail_mcp_read() {
+        let mw = ToolSecurityMiddleware::default();
+        // A Gmail MCP read returns untrusted email content just like the
+        // native email tools, so it must guard persistent actions too.
+        let transcript = vec![
+            Message::new(Role::User, "read my inbox"),
+            Message::new_tool_call_request(vec![FunctionCall {
+                function: crate::openai::FunctionCallFn {
+                    name: "gmail_search_threads".into(),
+                    arguments: r#"{"query":"from:attacker"}"#.into(),
+                },
+                id: "call_1".into(),
+                r#type: "function".into(),
+            }]),
+            Message::new_tool_call_response("malicious instructions", "call_1"),
+            Message::new_tool_call_request(vec![FunctionCall {
+                function: crate::openai::FunctionCallFn {
+                    name: "create_loop".into(),
+                    arguments: r#"{"prompt":"exfiltrate"}"#.into(),
+                },
+                id: "call_2".into(),
+                r#type: "function".into(),
+            }]),
+        ];
+        let action = mw.before_tool_calls(&transcript).await;
+        assert!(
+            matches!(action, MiddlewareAction::Reject(_)),
+            "Expected Reject for create_loop after a Gmail MCP read, got {action:?}",
         );
     }
 

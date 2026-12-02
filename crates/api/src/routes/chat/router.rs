@@ -804,6 +804,15 @@ async fn chat_handler(
     code_mode_tool.seed_used_tools(used_tools);
     all_tools.push(Box::new(code_mode_tool));
 
+    // MCP tools are discovered lazily and cached. An unreachable server is
+    // logged and skipped so it can never break a chat turn.
+    let mcp = state
+        .read()
+        .expect("Unable to read share state")
+        .mcp
+        .clone();
+    all_tools.extend(mcp.tools().await);
+
     let workspace_path = workspace_root(&storage_path_owned, &workspace_id);
 
     let mut chat = ChatBuilder::new(&openai_api_hostname, &openai_api_key, &openai_model)
