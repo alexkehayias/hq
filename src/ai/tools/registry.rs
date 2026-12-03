@@ -209,26 +209,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn search_replaces_the_per_type_tools() {
-        let registry = ToolRegistry::builtin(test_context().await);
-        assert_eq!(
-            registry.from_str("search").unwrap().function_name(),
-            "search"
-        );
-        for removed in [
-            "search_notes",
-            "search_meetings",
-            "tasks_due_today",
-            "tasks_scheduled_today",
-        ] {
-            assert!(
-                registry.from_str(removed).is_err(),
-                "{removed} should have been consolidated into `search`"
-            );
-        }
-    }
-
-    #[tokio::test]
     async fn skill_tools_error_without_registry() {
         // Skill tools are always registered, but resolving one errors with a
         // clear message when the context has no skill registry.

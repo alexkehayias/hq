@@ -10,9 +10,8 @@ use serde::{Deserialize, Serialize};
 use tokio_rusqlite::Connection;
 
 /// The search tool searches the index directly rather than looping back
-/// through the HTTP API. These mirror the API defaults.
+/// through the HTTP API.
 const INCLUDE_SIMILARITY: bool = false;
-const TRUNCATE: bool = true;
 const DEFAULT_LIMIT: usize = 20;
 
 #[derive(Serialize)]
@@ -53,7 +52,8 @@ impl ToolCall for SearchTool {
             &self.index_path,
             &self.db,
             INCLUDE_SIMILARITY,
-            TRUNCATE,
+            // Truncation is handled globally by the chat loop.
+            false,
             &query,
             DEFAULT_LIMIT,
         )
