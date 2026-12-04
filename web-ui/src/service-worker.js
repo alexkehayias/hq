@@ -4,7 +4,7 @@
 // changes: the new bytes make the browser install this worker, and `activate`
 // deletes the stale cache. This is how installed PWAs get updates without a
 // reinstall.
-const CACHE_NAME = 'my-pwa-cache-v26';
+const CACHE_NAME = 'my-pwa-cache-v28';
 
 // Everything the app shell needs, precached on install. `cache.addAll` is
 // all-or-nothing — a single 404 aborts the install — so keep this in sync with
@@ -59,6 +59,7 @@ const urlsToCache = [
   '/chat/index.html',
   '/chat/index.js',
   '/chat/attachment-bubble.js',
+  '/chat/image-viewer.js',
   '/chat/message-bubble.js',
   '/chat/img/dog1.png',
   '/chat/img/dog2.png',

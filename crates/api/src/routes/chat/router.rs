@@ -38,7 +38,7 @@ use hq::ai::chat::{
 use hq::ai::tools::{
     BashTool, CalendarTool, CodeModeTool, CreateChannelTool, CreateLoopTool, DateTimeTool,
     DecisionTool, DeleteLoopTool, EmailSearchTool, EmailUnreadTool, EmitChannelTool, ListLoopsTool,
-    NotifyTool, PythonTool, SearchTool, SubagentTool, Tool, ToolConfig, WebSearchTool,
+    MermaidTool, NotifyTool, PythonTool, SearchTool, SubagentTool, Tool, ToolConfig, WebSearchTool,
     WebsiteViewTool, run_in_sandbox,
 };
 use hq::anthropic::claude::{ClaudeCodeSession, Delta, StreamEvent};
@@ -309,6 +309,7 @@ async fn chat_handler(
         index_dir_path,
         storage_path_owned,
         code_mode_tool,
+        mermaid_tool,
     ) = {
         let shared_state = state.read().expect("Unable to read share state");
         let AppConfig {
@@ -356,6 +357,7 @@ async fn chat_handler(
             decision_model: openai_decision_model.clone(),
         };
         let code_mode_tool = CodeModeTool::from_config(&tool_config)?;
+        let mermaid_tool = MermaidTool::from_config(&tool_config)?;
 
         (
             SearchTool::new(db.clone(), index_path),
@@ -383,6 +385,7 @@ async fn chat_handler(
             index_path.clone(),
             storage_path.clone(),
             code_mode_tool,
+            mermaid_tool,
         )
     };
 
@@ -404,6 +407,7 @@ async fn chat_handler(
         Box::new(delete_loop_tool),
         Box::new(create_channel_tool),
         Box::new(emit_channel_tool),
+        Box::new(mermaid_tool),
     ];
 
     // Only images are sent to the model; the upload API already restricts

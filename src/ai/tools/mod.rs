@@ -12,6 +12,9 @@ pub use decision::DecisionTool;
 pub mod search;
 pub use search::SearchTool;
 
+pub mod mermaid;
+pub use mermaid::MermaidTool;
+
 pub mod calendar;
 pub use calendar::CalendarTool;
 

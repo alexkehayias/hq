@@ -112,7 +112,7 @@ enum Command {
         #[arg(long, num_args = 1..)]
         tools: Vec<String>,
     },
-    /// Set up a development worktree with herdr and Claude Code
+    /// Set up a development worktree with Rex and Claude Code
     Develop {
         /// Branch/worktree name
         name: String,
