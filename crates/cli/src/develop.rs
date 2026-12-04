@@ -2,11 +2,14 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 use std::env;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 use tokio::fs;
 
 use crate::{example_data, init};
+
+/// Label for the window that runs Claude Code in a worktree's Rex session.
+const CLAUDE_WINDOW_LABEL: &str = "Claude";
 
 /// Per-worktree Claude settings granting common dev-command permissions so Claude Code
 /// doesn't re-prompt for cargo/git/gh/hq/bin commands in each new worktree. Destructive
@@ -27,7 +30,7 @@ const CLAUDE_SETTINGS_LOCAL: &str = r#"{
       "Bash(./bin/*)",
       "Bash(../bin/biome *)",
       "Bash(sed *)",
-      "Bash(herdr *)"
+      "Bash(rex *)"
     ],
     "ask": [
       "Bash(git reset --hard *)",
@@ -163,220 +166,200 @@ pub async fn run(
         example_data::run(".hq-data/notes", ".hq-data/index", ".hq-data/db").await?;
     }
 
-    // Step 8: Ensure herdr server is running (start a background server if needed)
-    println!("\n--- Starting herdr ---");
-    ensure_herdr_server()?;
+    // Step 8: Ensure the Rex server is running (start a background server if needed)
+    println!("\n--- Starting Rex ---");
+    ensure_rex_server()?;
 
-    // Step 9: Find an existing workspace for this worktree, or create a new one.
-    // Reusing prevents duplicate workspaces when re-running `hq develop <name>` on an
-    // existing worktree (tmux used `-s {name}` which failed on collision; herdr has no
-    // such guard, so we match by cwd instead).
+    // Step 9: Find an existing session for this worktree, or create a new one.
+    // Reusing prevents duplicate sessions when re-running `hq develop <name>` on an
+    // existing worktree. Sessions are labeled with the branch name.
     let worktree_abs = worktree_dir.to_string_lossy().to_string();
-
-    let (workspace_id, root_pane) = match find_workspace_for_cwd(&worktree_abs)? {
-        Some(found) => {
-            println!("  Reusing existing herdr workspace for {worktree_abs}");
-            found
+    let session_id = match find_session_by_label(&name)? {
+        Some(session_id) => {
+            println!("  Reusing existing Rex session '{name}'");
+            ensure_session_has_window(&session_id, &worktree_abs, port, &host)?;
+            session_id
         }
         None => {
-            println!("  Creating herdr workspace for {worktree_abs}...");
-            create_herdr_workspace(&worktree_abs, &name)?
+            println!("  Creating Rex session '{name}' for {worktree_abs}...");
+            create_rex_session(&name, &worktree_abs, port, &host)?
         }
     };
 
-    // Step 10: Start Claude Code in the workspace's root pane
-    start_claude_in_pane(&root_pane)?;
-    println!("  Started Claude Code in root pane {root_pane}");
-
-    // Step 11: Focus our workspace so attach shows it (not some other one)
-    focus_workspace(&workspace_id)?;
-
-    // Step 12: Attach to herdr (blocks until detach)
+    // Step 10: Show the session in the Rex app. This is a client action, so it needs
+    // Remote Control enabled; fall back to telling the user which session to open.
     println!("\n=== Setup complete ===");
-    println!("  Attaching to herdr (Ctrl-B Q to detach, server keeps running)...\n");
-    let status = Command::new("herdr")
-        .status()
-        .context("Failed to attach to herdr")?;
-    if !status.success() {
-        anyhow::bail!("herdr attach failed");
+    if select_rex_session(&session_id).is_ok() {
+        println!("  Switched the Rex app to session '{name}'");
+    } else {
+        println!("  Open session '{name}' from the Rex app");
+        println!("  (enable Remote Control in Rex settings to switch automatically)");
     }
 
     Ok(())
 }
 
-/// Ensure a herdr server is running. If `herdr status server` reports running, do nothing.
-/// Otherwise spawn `herdr server` as a detached background process (stdio → /dev/null so it
-/// doesn't interfere with our later `herdr` attach) and poll until ready (up to 5s).
-fn ensure_herdr_server() -> Result<()> {
-    if herdr_server_running()? {
+/// Ensure a Rex server is running. `rex server status` tells us whether one is already
+/// accepting connections; otherwise `rex server start` launches a persistent detached
+/// server, and we poll until it answers (up to 5s).
+fn ensure_rex_server() -> Result<()> {
+    if rex_server_running()? {
         return Ok(());
     }
 
-    println!("  herdr server not running, starting background server...");
-    Command::new("herdr")
-        .arg("server")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .context(
-            "Failed to spawn herdr server — is herdr installed? https://herdr.dev/docs/install/",
-        )?;
+    println!("  rex server not running, starting background server...");
+    let status = Command::new("rex")
+        .args(["server", "start"])
+        .status()
+        .context("Failed to run `rex server start` — is rex installed?")?;
+    if !status.success() {
+        anyhow::bail!("rex server start failed");
+    }
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
-        if herdr_server_running()? {
-            println!("  herdr server is ready");
+        if rex_server_running()? {
+            println!("  rex server is ready");
             return Ok(());
         }
     }
-    anyhow::bail!("herdr server did not become ready within 5s")
+    anyhow::bail!("rex server did not become ready within 5s")
 }
 
-/// Check whether `herdr status server` reports a running server.
-fn herdr_server_running() -> Result<bool> {
-    let output = Command::new("herdr")
-        .args(["status", "server"])
+/// Check whether a Rex server answers at the configured endpoint. `--autostart=false`
+/// keeps the check from spawning a server as a side effect.
+fn rex_server_running() -> Result<bool> {
+    let output = Command::new("rex")
+        .args(["--autostart=false", "server", "status", "--json"])
         .output()
-        .context("Failed to run `herdr status server` — is herdr installed?")?;
+        .context("Failed to run `rex server status` — is rex installed?")?;
+    Ok(output.status.success())
+}
+
+/// Find an existing Rex session labeled `label`. `hq develop` labels the session after the
+/// worktree, so re-running it on an existing worktree reuses that session instead of
+/// creating a duplicate.
+fn find_session_by_label(label: &str) -> Result<Option<String>> {
+    let output = Command::new("rex")
+        .args(["session", "ls", "--json"])
+        .output()
+        .context("Failed to run `rex session ls`")?;
     if !output.status.success() {
-        return Ok(false);
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(stdout.contains("status: running"))
-}
-
-/// Search existing herdr workspaces for one whose root pane's cwd matches `worktree_abs`.
-/// Returns `(workspace_id, root_pane_id)` if found, so we can reuse instead of duplicating.
-/// Matches by pane cwd because `workspace list` does not expose a cwd field at the workspace
-/// level — only panes carry one.
-fn find_workspace_for_cwd(worktree_abs: &str) -> Result<Option<(String, String)>> {
-    let list_output = Command::new("herdr")
-        .args(["workspace", "list"])
-        .output()
-        .context("Failed to run `herdr workspace list`")?;
-    if !list_output.status.success() {
         return Ok(None);
     }
-    let list_json: Value = serde_json::from_slice(&list_output.stdout)
-        .context("Failed to parse `herdr workspace list` output as JSON")?;
-    let workspaces = list_json
-        .get("result")
-        .and_then(|r| r.get("workspaces"))
-        .and_then(|w| w.as_array())
-        .context("workspace list response missing result.workspaces array")?;
+    let json: Value = serde_json::from_slice(&output.stdout)
+        .context("Failed to parse `rex session ls` output as JSON")?;
+    let sessions = json
+        .get("sessions")
+        .and_then(|s| s.as_array())
+        .context("session list response missing sessions array")?;
 
-    for ws in workspaces {
-        let workspace_id = ws
-            .get("workspace_id")
-            .and_then(|v| v.as_str())
-            .with_context(|| format!("workspace entry missing workspace_id: {ws:?}"))?
-            .to_string();
-
-        // For each workspace, fetch its panes and look for one whose cwd matches.
-        let pane_output = Command::new("herdr")
-            .args(["pane", "list", "--workspace", &workspace_id])
-            .output()
-            .with_context(|| {
-                format!("Failed to run `herdr pane list --workspace {workspace_id}`")
-            })?;
-        if !pane_output.status.success() {
-            continue;
-        }
-        let pane_json: Value = match serde_json::from_slice(&pane_output.stdout) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        let panes = pane_json
-            .get("result")
-            .and_then(|r| r.get("panes"))
-            .and_then(|p| p.as_array());
-        if let Some(panes) = panes {
-            for pane in panes {
-                if pane.get("cwd").and_then(|c| c.as_str()) == Some(worktree_abs) {
-                    let root_pane = pane
-                        .get("pane_id")
-                        .and_then(|v| v.as_str())
-                        .with_context(|| format!("pane entry missing pane_id: {pane:?}"))?
-                        .to_string();
-                    return Ok(Some((workspace_id, root_pane)));
-                }
-            }
-        }
-    }
-    Ok(None)
+    Ok(sessions
+        .iter()
+        .find(|s| s.get("label").and_then(|l| l.as_str()) == Some(label))
+        .and_then(|s| s.get("session_id"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string))
 }
 
-/// Create a new herdr workspace for `worktree_abs` with label `name`. Sets ZDOTDIR env var
-/// pointing at `.hq-data/` so zsh sources our custom .zshrc (which exports HQ_*). Returns
-/// `(workspace_id, root_pane_id)`. Uses `--no-focus` so we don't yank an attached client's
-/// view mid-setup; explicit `workspace focus` happens later.
-fn create_herdr_workspace(worktree_abs: &str, name: &str) -> Result<(String, String)> {
-    let zdotdir = format!("{worktree_abs}/.hq-data");
-    let output = Command::new("herdr")
-        .args([
-            "workspace",
-            "create",
-            "--cwd",
-            worktree_abs,
-            "--label",
-            name,
-            "--env",
-            &format!("ZDOTDIR={zdotdir}"),
-            "--no-focus",
-        ])
+/// Start Claude Code in an existing session when all of its windows have closed (for
+/// example because Claude Code exited). A session with a live window is left untouched so
+/// re-running `hq develop` doesn't launch a second Claude Code.
+fn ensure_session_has_window(
+    session_id: &str,
+    worktree_abs: &str,
+    port: u16,
+    host: &str,
+) -> Result<()> {
+    let output = Command::new("rex")
+        .args(["session", "inspect", session_id, "--json"])
         .output()
-        .context("Failed to run `herdr workspace create`")?;
+        .with_context(|| format!("Failed to run `rex session inspect {session_id}`"))?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("herdr workspace create failed: {stderr}");
+        anyhow::bail!("rex session inspect failed");
     }
     let json: Value = serde_json::from_slice(&output.stdout)
-        .context("Failed to parse `herdr workspace create` output as JSON")?;
-    let result = json
-        .get("result")
-        .context("workspace create response missing result")?;
-    let root_pane = result
-        .get("root_pane")
-        .and_then(|r| r.get("pane_id"))
-        .and_then(|v| v.as_str())
-        .context("workspace create response missing result.root_pane.pane_id")?
-        .to_string();
-    let workspace_id = result
-        .get("workspace")
-        .and_then(|w| w.get("workspace_id"))
-        .and_then(|v| v.as_str())
-        .context("workspace create response missing result.workspace.workspace_id")?
-        .to_string();
-    Ok((workspace_id, root_pane))
-}
+        .context("Failed to parse `rex session inspect` output as JSON")?;
+    let has_windows = json
+        .get("windows")
+        .and_then(|w| w.as_array())
+        .is_some_and(|w| !w.is_empty());
+    if has_windows {
+        return Ok(());
+    }
 
-/// Run `claude` in the given pane atomically (text + Enter). Claude Code inherits the
-/// pane's zsh env, which includes ZDOTDIR (set on workspace create) → .hq-data/.zshrc → HQ_*.
-fn start_claude_in_pane(root_pane: &str) -> Result<()> {
-    let status = Command::new("herdr")
-        .args(["pane", "run", root_pane, "claude"])
-        .status()
-        .with_context(|| format!("Failed to run `herdr pane run {root_pane} claude`"))?;
-    if !status.success() {
-        anyhow::bail!("herdr pane run failed");
+    println!("  Session has no windows; starting Claude Code...");
+    let output = Command::new("rex")
+        .args([
+            "window",
+            "new",
+            CLAUDE_WINDOW_LABEL,
+            "-s",
+            session_id,
+            "-c",
+            worktree_abs,
+        ])
+        .arg("--env")
+        .arg("HQ_STORAGE_PATH=.hq-data")
+        .arg("--env")
+        .arg(format!("HQ_PORT={port}"))
+        .arg("--env")
+        .arg(format!("HQ_HOST={host}"))
+        .args(["--json", "--", "claude"])
+        .output()
+        .context("Failed to run `rex window new`")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("rex window new failed: {stderr}");
     }
     Ok(())
 }
 
-/// Focus the given workspace so the subsequent `herdr` attach shows our worktree's
-/// workspace, not some other one in the shared default session. Best-effort: logs a warning
-/// on failure rather than bailing, since attach still works without explicit focus.
-fn focus_workspace(workspace_id: &str) -> Result<()> {
-    let status = Command::new("herdr")
-        .args(["workspace", "focus", workspace_id])
-        .status()
-        .with_context(|| format!("Failed to run `herdr workspace focus {workspace_id}`"))?;
-    if !status.success() {
-        eprintln!(
-            "  warning: herdr workspace focus failed (attach may show a different workspace)"
-        );
+/// Create a Rex session labeled `name`, running Claude Code in its first window with the
+/// worktree's storage, port, and host environment. Returns the session ID.
+fn create_rex_session(name: &str, worktree_abs: &str, port: u16, host: &str) -> Result<String> {
+    let output = Command::new("rex")
+        .args([
+            "new",
+            name,
+            "-c",
+            worktree_abs,
+            "--window",
+            CLAUDE_WINDOW_LABEL,
+        ])
+        .arg("--env")
+        .arg("HQ_STORAGE_PATH=.hq-data")
+        .arg("--env")
+        .arg(format!("HQ_PORT={port}"))
+        .arg("--env")
+        .arg(format!("HQ_HOST={host}"))
+        .args(["--json", "--", "claude"])
+        .output()
+        .context("Failed to run `rex new` — is rex installed?")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("rex new failed: {stderr}");
+    }
+    let json: Value = serde_json::from_slice(&output.stdout)
+        .context("Failed to parse `rex new` output as JSON")?;
+    json.get("session_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .context("rex new response missing session_id")
+}
+
+/// Ask the connected Rex app to switch to `session_id`. This is a client action, so it only
+/// works when Remote Control is enabled and exactly one app is connected; the caller treats
+/// failure as non-fatal and tells the user to open the session manually.
+fn select_rex_session(session_id: &str) -> Result<()> {
+    let output = Command::new("rex")
+        .args(["do", "session.select", &format!("session_id={session_id}")])
+        .output()
+        .context("Failed to run `rex do session.select`")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("{}", stderr.trim());
     }
     Ok(())
 }
