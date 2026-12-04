@@ -279,7 +279,7 @@ Subcommands via clap: `init`, `migrate`, `serve`, `index`, `rebuild`, `query`, `
 This project uses git worktrees for isolated development. Each worktree gets its own storage, database, and server port.
 
 ```bash
-# One-command: create worktree, set up env, start Claude Code in herdr
+# One-command: create worktree, set up env, start Claude Code in a Rex session
 cargo run -p hq-cli -- develop <branch-name>
 
 # Or manually:
@@ -290,14 +290,14 @@ cargo run -p hq-cli -- develop . --no-init --no-examples
 ```
 
 Key behaviors:
-- **`hq develop`**: Creates a worktree, sets up storage, picks a port, runs init, loads example data, writes `.hq-data/.zshrc` with env vars (`HQ_STORAGE_PATH`, `HQ_PORT`, `HQ_HOST`), creates a herdr workspace with `ZDOTDIR` set, and starts Claude Code in it.
-- **Ports**: `hq develop` picks an available port starting from 2222 and sets `$HQ_PORT` in the herdr workspace (via `.zshrc`). `run.sh` requires `$HQ_PORT` to be set.
-- **Environment**: `hq develop` writes `.hq-data/.zshrc` that sources your zsh config then sets worktree-specific env vars. No env files are persisted to disk.
+- **`hq develop`**: Creates a worktree, sets up storage, picks a port, runs init, loads example data, and creates a Rex session labeled after the branch. The session's first window runs an interactive shell with `ZDOTDIR` pointed at `.hq-data`, so `.hq-data/.zshrc` sources your zsh config (API keys included) and exports `HQ_STORAGE_PATH`, `HQ_PORT`, and `HQ_HOST` before starting Claude Code.
+- **Ports**: `hq develop` picks an available port starting from 2222 and exports it as `$HQ_PORT`. `run.sh` requires `$HQ_PORT` to be set.
+- **Environment**: `hq develop` writes `.hq-data/.zshrc`, which sources your zsh config then sets the worktree-specific env vars. The Rex session sources it via `ZDOTDIR`, so the shell matches your normal zsh environment.
 - **`.claude/worktrees/`** is gitignored — worktree directories are not committed.
 - **Storage**: `.hq-data/` contains subdirs (`db/`, `index/`, `notes/`, etc.).
-- **Quick start**: `cargo run -p hq-cli -- develop <branch-name>` creates a worktree from main, runs setup, and launches Claude Code in a herdr workspace.
-- **herdr**: The develop command uses [herdr](https://herdr.dev/) as its terminal multiplexer. It starts a background herdr server if one isn't running, creates a workspace for the worktree, pre-spawns Claude Code in it, and attaches. Detach with `Ctrl-B Q` (server keeps running). Reattach later with bare `herdr`. Run `herdr server stop` to end sessions. Each worktree gets its own workspace in the shared default session.
-- **Worktrees vs workspaces**: A **worktree** is a Git concept — it's a directory on disk where a branch is checked out (created by `git worktree add`). A **workspace** is herdr's project-level container inside the running server; it holds tabs and panes (real terminals). The develop command pairs them 1:1: the worktree is your source code on disk, and the workspace is where Claude Code actually runs. The root pane's cwd points at the worktree directory, so terminals inside the workspace see your code. Detaching herdr leaves both intact — the worktree stays on disk, and the workspace (with Claude still running) persists in the server until you `herdr server stop`.
+- **Quick start**: `cargo run -p hq-cli -- develop <branch-name>` creates a worktree from main, runs setup, and launches Claude Code in a Rex session.
+- **Rex**: The develop command uses [Rex](https://www.superlogical.com/rex/) as its terminal multiplexer. It starts a Rex server if one isn't running, reuses a session labeled after the worktree or creates one, and starts Claude Code in it. Switch to the session in the Rex app; enabling Remote Control lets `hq develop` switch automatically. Sessions persist on the Rex server after the app disconnects.
+- **Worktrees vs sessions**: A **worktree** is a Git concept — it's a directory on disk where a branch is checked out (created by `git worktree add`). A **session** is Rex's container for windows (tabs) and blocks (terminals) inside the running server. The develop command pairs them 1:1: the worktree is your source code on disk, and the session is where Claude Code runs. The session's first terminal starts in the worktree directory.
 
 ## Testing
 
