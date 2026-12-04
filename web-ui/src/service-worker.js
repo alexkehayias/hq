@@ -59,6 +59,7 @@ const urlsToCache = [
   '/chat/index.html',
   '/chat/index.js',
   '/chat/attachment-bubble.js',
+  '/chat/image-viewer.js',
   '/chat/message-bubble.js',
   '/chat/img/dog1.png',
   '/chat/img/dog2.png',
