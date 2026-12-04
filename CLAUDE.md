@@ -290,9 +290,9 @@ cargo run -p hq-cli -- develop . --no-init --no-examples
 ```
 
 Key behaviors:
-- **`hq develop`**: Creates a worktree, sets up storage, picks a port, runs init, loads example data, and creates a Rex session labeled after the branch. The session's first window runs Claude Code with `HQ_STORAGE_PATH`, `HQ_PORT`, and `HQ_HOST` set.
-- **Ports**: `hq develop` picks an available port starting from 2222 and passes it as `$HQ_PORT` to Claude Code. `run.sh` requires `$HQ_PORT` to be set.
-- **Environment**: `hq develop` also writes `.hq-data/.zshrc`, which sources your zsh config then sets the worktree-specific env vars; source it when opening a shell in the worktree by hand.
+- **`hq develop`**: Creates a worktree, sets up storage, picks a port, runs init, loads example data, and creates a Rex session labeled after the branch. The session's first window runs an interactive shell with `ZDOTDIR` pointed at `.hq-data`, so `.hq-data/.zshrc` sources your zsh config (API keys included) and exports `HQ_STORAGE_PATH`, `HQ_PORT`, and `HQ_HOST` before starting Claude Code.
+- **Ports**: `hq develop` picks an available port starting from 2222 and exports it as `$HQ_PORT`. `run.sh` requires `$HQ_PORT` to be set.
+- **Environment**: `hq develop` writes `.hq-data/.zshrc`, which sources your zsh config then sets the worktree-specific env vars. The Rex session sources it via `ZDOTDIR`, so the shell matches your normal zsh environment.
 - **`.claude/worktrees/`** is gitignored — worktree directories are not committed.
 - **Storage**: `.hq-data/` contains subdirs (`db/`, `index/`, `notes/`, etc.).
 - **Quick start**: `cargo run -p hq-cli -- develop <branch-name>` creates a worktree from main, runs setup, and launches Claude Code in a Rex session.

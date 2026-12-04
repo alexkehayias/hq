@@ -265,7 +265,9 @@ fn find_session_by_label(label: &str) -> Result<Option<String>> {
 
 /// Start Claude Code in an existing session when all of its windows have closed (for
 /// example because Claude Code exited). A session with a live window is left untouched so
-/// re-running `hq develop` doesn't launch a second Claude Code.
+/// re-running `hq develop` doesn't launch a second Claude Code. The terminal runs an
+/// interactive shell with ZDOTDIR pointed at `.hq-data/`, so `.hq-data/.zshrc` sources the
+/// user's zsh config (API keys included) and exports the worktree env.
 fn ensure_session_has_window(
     session_id: &str,
     worktree_abs: &str,
@@ -290,6 +292,7 @@ fn ensure_session_has_window(
     }
 
     println!("  Session has no windows; starting Claude Code...");
+    let zdotdir = format!("{worktree_abs}/.hq-data");
     let output = Command::new("rex")
         .args([
             "window",
@@ -299,7 +302,10 @@ fn ensure_session_has_window(
             session_id,
             "-c",
             worktree_abs,
+            "--interactive",
         ])
+        .arg("--env")
+        .arg(format!("ZDOTDIR={zdotdir}"))
         .arg("--env")
         .arg("HQ_STORAGE_PATH=.hq-data")
         .arg("--env")
@@ -316,9 +322,12 @@ fn ensure_session_has_window(
     Ok(())
 }
 
-/// Create a Rex session labeled `name`, running Claude Code in its first window with the
-/// worktree's storage, port, and host environment. Returns the session ID.
+/// Create a Rex session labeled `name`, running Claude Code in its first window. The
+/// terminal runs an interactive shell with ZDOTDIR pointed at `.hq-data/`, so
+/// `.hq-data/.zshrc` sources the user's zsh config (API keys included) and exports the
+/// worktree env. Returns the session ID.
 fn create_rex_session(name: &str, worktree_abs: &str, port: u16, host: &str) -> Result<String> {
+    let zdotdir = format!("{worktree_abs}/.hq-data");
     let output = Command::new("rex")
         .args([
             "new",
@@ -327,7 +336,10 @@ fn create_rex_session(name: &str, worktree_abs: &str, port: u16, host: &str) -> 
             worktree_abs,
             "--window",
             CLAUDE_WINDOW_LABEL,
+            "--interactive",
         ])
+        .arg("--env")
+        .arg(format!("ZDOTDIR={zdotdir}"))
         .arg("--env")
         .arg("HQ_STORAGE_PATH=.hq-data")
         .arg("--env")
