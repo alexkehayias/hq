@@ -12,6 +12,9 @@ pub use decision::DecisionTool;
 pub mod meeting_search;
 pub use meeting_search::MeetingSearchTool;
 
+pub mod mermaid;
+pub use mermaid::MermaidTool;
+
 pub mod note_search;
 pub use note_search::NoteSearchTool;
 
