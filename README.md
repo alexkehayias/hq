@@ -124,7 +124,31 @@ Searching the index uses AQL (Alex Query Language) which is roughly `orgql` synt
 |-----------------|----------------------------|--------------------------------------------------------|
 | Fielded Term    | `title:rust`               | Single term                                            |
 | Phrase          | `title:"rust programming"` | Quoted term                                            |
-| Multiple Values | `title:rust,python`        | Multiple values separated by comma are AND-ed together |
-| Default Term    | `hello world`              | Defaults to searching the body and title field         |
-| Negation        | `-title:rust`              | Negates any term                                       |
-| Range           | `date:>2025-01-01`         | Operations supported `>`, `>=`, `<`, `<=`              |
+| Multiple Values | `tags:work,urgent`         | Comma-separated values are OR-ed together              |
+| Repeated Field  | `tags:work tags:urgent`    | Repeating a field is AND-ed                            |
+| Default Term    | `hello world`              | Searches the title and body fields                     |
+| Negation        | `-title:rust`              | Prefixing a term with `-` negates it                   |
+| Field Exists    | `deadline:`                | Matches documents that have a value in the field       |
+| Range           | `date:>2025-01-01`         | Operations supported `>`, `>=`, `<`, `<=` on date fields |
+
+There are no explicit `AND` / `OR` / `NOT` keywords. Terms separated by
+spaces are AND-ed; values separated by commas are OR-ed; prefix a term with
+`-` to negate it. Comma OR works only within one field — for OR across
+different fields, run separate searches. To search for the literal word
+`AND`, `OR`, or `NOT`, quote it (`"AND"`).
+
+### Fields
+
+`title`, `body`, `tags` (alias `tag`), `status` (alias `todo`), `category`
+(alias `project`), `type` (`note`, `task`, `meeting`, `heading`, `chat`),
+`date`, `scheduled`, `deadline` (alias `due`), `closed`, `file_name`, `id`,
+`chat_role`.
+
+Task statuses are `todo`, `next`, `waiting`, `done`, `canceled`, and
+`someday`.
+
+Queries are validated before they run: unknown fields, invalid `type`
+values, ranges on non-date fields, and malformed `YYYY-MM-DD` dates produce
+an error explaining what was expected. The AI `search` tool uses the same
+validation and returns those messages to the model so it can correct the
+query.

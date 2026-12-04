@@ -10,9 +10,9 @@ use crate::openai::{BoxedToolCall, ToolCall};
 use super::{
     BashTool, CalendarTool, CodeModeTool, CreateChannelTool, CreateLoopTool, DateTimeTool,
     DecisionTool, DeleteLoopTool, EmailSearchTool, EmailUnreadTool, EmitChannelTool, ListLoopsTool,
-    ListSkillsTool, LoadSkillTool, MeetingSearchTool, MermaidTool, NoteSearchTool, NotifyTool,
-    PythonTool, ReadSkillFileTool, SaveSkillTool, SearchSkillsTool, SubagentTool,
-    TasksDueTodayTool, TasksScheduledTodayTool, WebSearchTool, WebsiteViewTool, WorkOnSkillTool,
+    ListSkillsTool, LoadSkillTool, MermaidTool, NotifyTool, PythonTool, ReadSkillFileTool,
+    SaveSkillTool, SearchSkillsTool, SearchTool, SubagentTool, WebSearchTool, WebsiteViewTool,
+    WorkOnSkillTool,
 };
 
 /// Shared dependencies needed to construct tools by name.
@@ -21,6 +21,7 @@ pub struct ToolConfig {
     pub db: Connection,
     pub api_base_url: String,
     pub storage_path: String,
+    pub index_path: String,
     pub vapid_key_path: String,
     pub session_id: String,
     pub notification_url: Option<String>,
@@ -91,14 +92,11 @@ impl ToolRegistry {
         registry.register::<DecisionTool>();
         registry.register::<NotifyTool>();
         registry.register::<CalendarTool>();
-        registry.register::<NoteSearchTool>();
-        registry.register::<MeetingSearchTool>();
+        registry.register::<SearchTool>();
         registry.register::<MermaidTool>();
         registry.register::<WebSearchTool>();
         registry.register::<EmailUnreadTool>();
         registry.register::<EmailSearchTool>();
-        registry.register::<TasksDueTodayTool>();
-        registry.register::<TasksScheduledTodayTool>();
         registry.register::<SubagentTool>();
         registry.register::<CreateLoopTool>();
         registry.register::<ListLoopsTool>();
@@ -169,6 +167,7 @@ mod tests {
             db,
             api_base_url: "http://localhost:2222".to_string(),
             storage_path: dir.path().to_string_lossy().to_string(),
+            index_path: dir.path().join("index").to_string_lossy().to_string(),
             vapid_key_path: String::new(),
             session_id: "test-session".to_string(),
             notification_url: None,

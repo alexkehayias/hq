@@ -221,6 +221,7 @@ mod tests {
             db,
             api_base_url: String::new(),
             storage_path: String::from("/tmp"),
+            index_path: String::from("/tmp/index"),
             vapid_key_path: String::new(),
             session_id: String::from("../escape"),
             notification_url: None,
