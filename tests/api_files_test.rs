@@ -152,6 +152,59 @@ mod tests {
         assert_eq!(bytes.as_ref(), PNG_BYTES);
     }
 
+    /// Tool-rendered SVGs in the workspace `files/` directory are served as
+    /// images, with active content blocked on the response.
+    #[tokio::test]
+    #[serial]
+    async fn it_serves_workspace_svg() {
+        let (app, state) = test_app_with_state().await;
+        let storage = state.config.storage_path.clone();
+        let session_id = "session-svg";
+        let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><rect/></svg>";
+
+        let dir = files_dir(&storage, session_id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("chart.svg"), svg).unwrap();
+
+        let response = app
+            .oneshot(get_request(session_id, "chart.svg"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get("content-type").unwrap(),
+            "image/svg+xml"
+        );
+        assert!(response.headers().get("content-security-policy").is_some());
+
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_ref(), svg);
+    }
+
+    /// SVG uploads are rejected: only tool-rendered SVGs are served.
+    #[tokio::test]
+    #[serial]
+    async fn it_rejects_svg_upload() {
+        let (app, state) = test_app_with_state().await;
+        let storage = state.config.storage_path.clone();
+        let session_id = "session-svg-upload";
+
+        let body = multipart_body(&[
+            ("session_id", None, session_id.as_bytes()),
+            (
+                "file",
+                Some("chart.svg"),
+                b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+            ),
+        ]);
+
+        let response = app.oneshot(upload_request(body)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(!files_dir(&storage, session_id).join("chart.svg").exists());
+    }
+
     /// Fetching a file that isn't there is a 404.
     #[tokio::test]
     #[serial]

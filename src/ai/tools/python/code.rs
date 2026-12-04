@@ -51,6 +51,7 @@ const BRIDGED_TOOLS: &[&str] = &[
     "load_skill",
     "notify",
     "read_skill_file",
+    "render_mermaid",
     "save_skill",
     "search_emails",
     "search_meetings",

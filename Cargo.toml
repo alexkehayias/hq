@@ -47,6 +47,7 @@ terminal_size = "0.4.4"
 unicode-width = "0.2.2"
 wasmtime = { version = "50.0.0", features = ["winch"] }
 wasmtime-wasi = "50.0.0"
+mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 
 [profile.release]
 # Cross-crate LTO and single codegen unit for max optimization
