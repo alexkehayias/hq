@@ -33,7 +33,11 @@ sqlite-vec = "0.1.3"
 tokio = { version = "1.52.3", features = ["macros", "rt-multi-thread", "process", "io-std", "io-util", "fs", "net", "signal", "sync", "time"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-web-push = { version = "0.11.0", features = ["hyper-client"] }
+# No built-in HTTP client: notifications are sent with reqwest so the transport
+# uses rustls/aws-lc-rs. The default `isahc-client` would link curl + OpenSSL,
+# and `hyper-client` uses hyper-tls (native-tls), which has no post-quantum
+# support on macOS.
+web-push = { version = "0.11.0", default-features = false }
 base64 = "0.22.1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 jiff = { version = "1.0.0", features = ["serde"] }

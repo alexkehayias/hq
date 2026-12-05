@@ -43,3 +43,18 @@ jobs:
       env:
         HQ_UV: ${{ steps.setup-uv.outputs.uv-path }}
       run: cargo test --workspace --locked
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install cargo-audit
+      uses: taiki-e/install-action@v2
+      with:
+        tool: cargo-audit
+    # Reads Cargo.lock without building. Note that .cargo/config.toml's
+    # publish cooldown can hide a fixed crate version for up to seven days;
+    # when an advisory's only fix is newer than that, re-run with
+    # CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow.
+    - name: Audit dependencies
+      run: cargo audit
