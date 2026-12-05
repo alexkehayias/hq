@@ -6,7 +6,15 @@ rust-version = "1.100"
 
 [dependencies]
 anyhow = "1.0.103"
-fastembed = "5.17.2"
+# reqwest and ureq both depend on rustls with `default-features = false`, which
+# drops `prefer-post-quantum`. This direct dependency restores rustls' default
+# feature set workspace-wide via feature unification and floors the version at
+# the release that always prefers post-quantum key exchange.
+rustls = "0.23.48"
+# Default features use native-tls, which hf-hub selects explicitly and which has
+# no post-quantum support on macOS. `hf-hub` alone downloads over ureq/rustls;
+# the ort binary download is build-time only.
+fastembed = { version = "5.17.2", default-features = false, features = ["hf-hub", "image-models", "ort-download-binaries-rustls-tls"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
 tantivy = "0.26.1"

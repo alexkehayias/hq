@@ -43,3 +43,24 @@ jobs:
       env:
         HQ_UV: ${{ steps.setup-uv.outputs.uv-path }}
       run: cargo test --workspace --locked
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install Rust
+      uses: dtolnay/rust-toolchain@stable
+    # Compiled from source rather than pulled as a prebuilt binary, so the job
+    # needs no third-party install action. Pinned like the other tools in CI.
+    - name: Install cargo-audit
+      run: cargo install cargo-audit --locked --version 0.23.0
+    # Reads Cargo.lock without building. Note that .cargo/config.toml's
+    # publish cooldown can hide a fixed crate version for up to seven days;
+    # when an advisory's only fix is newer than that, re-run with
+    # CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow.
+    - name: Audit dependencies
+      # Non-blocking for now: the step still shows as failed when advisories are
+      # found, but does not fail the job. Make this blocking once the existing
+      # advisories are resolved.
+      continue-on-error: true
+      run: cargo audit
