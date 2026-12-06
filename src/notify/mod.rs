@@ -6,10 +6,7 @@ pub use models::*;
 use std::io::Cursor;
 
 use anyhow::Error;
-use web_push::{
-    ContentEncoding, HyperWebPushClient, SubscriptionInfo, VapidSignatureBuilder, WebPushClient,
-    WebPushMessageBuilder,
-};
+use web_push::{ContentEncoding, SubscriptionInfo, VapidSignatureBuilder, WebPushMessageBuilder};
 
 /// Result of sending a push notification
 #[derive(Debug)]
@@ -60,21 +57,55 @@ pub async fn send_push_notification(
         Err(e) => return PushSendResult::RetryableError(Error::new(e)),
     };
 
-    // Send the notification
-    let client = HyperWebPushClient::new();
-    match client.send(message).await {
-        Ok(()) => PushSendResult::Success,
-        Err(e) => {
-            let error_str = format!("{:?}", e);
-            // Check for 410 Gone - subscription is no longer valid
-            if error_str.contains("410") || error_str.contains("Gone") {
-                tracing::info!("Subscription no longer valid for {}: {}", endpoint, e);
-                PushSendResult::InvalidSubscription
-            } else {
-                tracing::warn!("Failed to send push notification to {}: {}", endpoint, e);
-                PushSendResult::RetryableError(Error::new(e))
-            }
+    // Send with reqwest so the transport uses rustls/aws-lc-rs (post-quantum
+    // key exchange). web-push's own clients use native-tls or isahc/curl.
+    let mut request = reqwest::Client::new()
+        .post(message.endpoint.to_string())
+        .header("TTL", message.ttl.to_string());
+
+    if let Some(urgency) = message.urgency {
+        request = request.header("Urgency", urgency.to_string());
+    }
+    if let Some(topic) = message.topic {
+        request = request.header("Topic", topic);
+    }
+    if let Some(payload) = message.payload {
+        request = request
+            .header(
+                reqwest::header::CONTENT_ENCODING,
+                payload.content_encoding.to_str(),
+            )
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream");
+        for (name, value) in payload.crypto_headers {
+            request = request.header(name, value);
         }
+        request = request.body(payload.content);
+    }
+
+    let response = match request.send().await {
+        Ok(response) => response,
+        Err(e) => return PushSendResult::RetryableError(Error::new(e)),
+    };
+
+    let status = response.status();
+    if status.is_success() {
+        PushSendResult::Success
+    } else if status == reqwest::StatusCode::GONE {
+        tracing::info!(
+            "Subscription no longer valid for {}: HTTP {}",
+            endpoint,
+            status
+        );
+        PushSendResult::InvalidSubscription
+    } else {
+        let body = response.text().await.unwrap_or_default();
+        tracing::warn!(
+            "Failed to send push notification to {}: HTTP {} {}",
+            endpoint,
+            status,
+            body
+        );
+        PushSendResult::RetryableError(anyhow::anyhow!("web push failed: HTTP {status}"))
     }
 }
 
