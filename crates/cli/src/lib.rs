@@ -6,6 +6,7 @@ use std::time::Duration;
 pub mod auth;
 pub mod bashkit;
 pub mod chat;
+pub mod db;
 pub mod develop;
 pub mod eval;
 pub mod example_data;
@@ -185,6 +186,11 @@ enum Command {
     Session {
         #[command(subcommand)]
         command: SessionCommand,
+    },
+    /// Inspect the hq database
+    Db {
+        #[command(subcommand)]
+        command: db::DbCommand,
     },
 }
 
@@ -563,6 +569,9 @@ async fn run_dispatch(cli: Cli, storage_path: &str) -> Result<()> {
                 session::run_get(db, &id).await?;
             }
         },
+        Some(Command::Db { command }) => {
+            db::run(&vec_db_path, command)?;
+        }
         None => {}
     }
 
