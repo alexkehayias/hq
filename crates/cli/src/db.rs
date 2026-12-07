@@ -1,14 +1,16 @@
-use anyhow::{Context, Result, bail};
-use clap::Subcommand;
-use hq::core::db::{db_file_path, open_db};
-use rustyline::DefaultEditor;
-use rustyline::error::ReadlineError;
 use std::ffi::CString;
 use std::io::{self, IsTerminal, Read};
 use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+use clap::Subcommand;
+use rustyline::DefaultEditor;
+use rustyline::error::ReadlineError;
 use tokio_rusqlite::ffi;
 use tokio_rusqlite::rusqlite::types::ValueRef;
 use tokio_rusqlite::rusqlite::{self, Connection};
+
+use hq::core::db::{db_file_path, open_db};
 
 #[derive(Subcommand)]
 pub enum DbCommand {
@@ -24,13 +26,13 @@ pub enum DbCommand {
     },
 }
 
-pub fn run(command: DbCommand, vec_db_path: &str) -> Result<()> {
+pub fn run(vec_db_path: &str, command: DbCommand) -> Result<()> {
     match command {
-        DbCommand::Shell { command } => shell(command, vec_db_path),
+        DbCommand::Shell { command } => shell(vec_db_path, command),
     }
 }
 
-fn shell(command: Option<String>, vec_db_path: &str) -> Result<()> {
+fn shell(vec_db_path: &str, command: Option<String>) -> Result<()> {
     let db_path = db_file_path(vec_db_path);
     if !Path::new(&db_path).exists() {
         bail!("Database not found at {db_path}. Run `hq init --db` or `hq migrate` first.");
@@ -198,15 +200,15 @@ fn print_table(columns: &[String], rows: &[Vec<String>]) {
         }
     }
 
-    print_row(columns, &widths);
+    print_row(&widths, columns);
     let separator: Vec<String> = widths.iter().map(|w| "-".repeat(*w)).collect();
-    print_row(&separator, &widths);
+    print_row(&widths, &separator);
     for row in rows {
-        print_row(row, &widths);
+        print_row(&widths, row);
     }
 }
 
-fn print_row(values: &[String], widths: &[usize]) {
+fn print_row(widths: &[usize], values: &[String]) {
     let mut line = String::new();
     for (i, value) in values.iter().enumerate() {
         if i > 0 {

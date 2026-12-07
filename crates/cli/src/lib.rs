@@ -570,7 +570,7 @@ async fn run_dispatch(cli: Cli, storage_path: &str) -> Result<()> {
             }
         },
         Some(Command::Db { command }) => {
-            db::run(command, &vec_db_path)?;
+            db::run(&vec_db_path, command)?;
         }
         None => {}
     }
