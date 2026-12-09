@@ -46,8 +46,6 @@ use crate::core::AppConfig;
 use crate::google::oauth::{find_refresh_token, refresh_access_token};
 use crate::openai::BoxedToolCall;
 
-pub use crate::core::GMAIL_MCP_URL;
-
 /// How to reach an MCP server.
 pub enum McpTransport {
     /// Spawn a local MCP server and speak JSON-RPC over its stdin/stdout.

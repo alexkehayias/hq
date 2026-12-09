@@ -1,9 +1,6 @@
 use std::env;
 use std::path::PathBuf;
 
-/// The Google-hosted Gmail MCP server.
-pub const GMAIL_MCP_URL: &str = "https://gmailmcp.googleapis.com/mcp/v1";
-
 /// Returns the directory for caching fastembed model files.
 ///
 /// Checks `HQ_FASTEMBED_CACHE_DIR` env var first. Falls back to
@@ -43,7 +40,7 @@ pub struct AppConfig {
     /// Gmail account whose stored OAuth token should authenticate the Google
     /// Workspace Gmail MCP server. `None` disables MCP tools.
     pub gmail_mcp_account: Option<String>,
-    /// Endpoint of the Gmail MCP server.
+    /// Endpoint of the Gmail MCP server. Required.
     pub gmail_mcp_url: String,
     pub google_search_api_key: String,
     pub google_search_cx_id: String,
@@ -76,8 +73,7 @@ impl Default for AppConfig {
         let gmail_mcp_account = env::var("HQ_GMAIL_MCP_ACCOUNT")
             .ok()
             .filter(|account| !account.trim().is_empty());
-        let gmail_mcp_url =
-            env::var("HQ_GMAIL_MCP_URL").unwrap_or_else(|_| GMAIL_MCP_URL.to_string());
+        let gmail_mcp_url = env::var("HQ_GMAIL_MCP_URL").expect("Missing HQ_GMAIL_MCP_URL");
         let openai_api_hostname =
             env::var("HQ_LOCAL_LLM_HOST").unwrap_or_else(|_| "https://api.openai.com".to_string());
         let openai_api_key =
