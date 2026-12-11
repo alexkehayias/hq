@@ -1,7 +1,7 @@
 use super::registry::{Tool, ToolConfig};
 use crate::notify::{
-    PushNotificationPayload, broadcast_push_notification, find_all_notification_subscriptions,
-    mark_push_subscription_invalid,
+    NotificationType, PushNotificationPayload, broadcast_push_notification,
+    find_all_notification_subscriptions, mark_push_subscription_invalid,
 };
 use crate::openai::{
     Function, Parameters, Property, RecoverableToolError, ToolCall, ToolType, parse_tool_args,
@@ -16,12 +16,16 @@ pub struct NotifyProps {
     pub message: Property,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<Property>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub r#type: Option<Property>,
 }
 
 #[derive(Deserialize)]
 pub struct NotifyArgs {
     pub message: String,
     pub title: Option<String>,
+    #[serde(default)]
+    pub r#type: NotificationType,
 }
 
 #[derive(Serialize)]
@@ -69,6 +73,7 @@ impl ToolCall for NotifyTool {
         let payload = self.payload(
             fn_args.title.as_deref().unwrap_or("Notification"),
             &fn_args.message,
+            fn_args.r#type,
         );
 
         let failed_subscriptions =
@@ -117,7 +122,7 @@ impl NotifyTool {
         let function = Function {
             name: Self::NAME.to_string(),
             description: String::from(
-                "Send a push notification to the user's devices. Use this to deliver important information that the user should see outside of the chat, such as completed tasks, alerts, summaries, or time-sensitive updates. The notification will appear on all devices where the web app is open and notifications are enabled. Clicking the notification opens the page this notification is linked to.",
+                "Send a push notification to the user's devices. Use this to deliver important information that the user should see outside of the chat, such as completed tasks, alerts, summaries, or time-sensitive updates. The notification will appear on all devices where the web app is open and notifications are enabled. Clicking the notification opens the page this notification is linked to. Pick the type that matches the notification's purpose so its icon is meaningful.",
             ),
             parameters: Parameters {
                 r#type: String::from("object"),
@@ -136,6 +141,18 @@ impl NotifyTool {
                         ),
                         r#enum: None,
                     }),
+                    r#type: Some(Property {
+                        r#type: String::from("string"),
+                        description: String::from(
+                            "Optional notification type, which selects the icon shown with the notification: 'general' (default, a bell), 'chat' (a chat reply), 'task' (a completed task), 'alert' (something that needs attention), or 'loop' (a loop run result).",
+                        ),
+                        r#enum: Some(
+                            NotificationType::ALL
+                                .iter()
+                                .map(|notification_type| notification_type.as_str().to_string())
+                                .collect(),
+                        ),
+                    }),
                 },
                 required: vec![String::from("message")],
                 additional_properties: false,
@@ -152,8 +169,20 @@ impl NotifyTool {
     }
 
     /// The push payload for a notification, linking to this tool's URL.
-    fn payload(&self, title: &str, message: &str) -> PushNotificationPayload {
-        PushNotificationPayload::new(title, message, self.url.as_deref(), None, None)
+    fn payload(
+        &self,
+        title: &str,
+        message: &str,
+        notification_type: NotificationType,
+    ) -> PushNotificationPayload {
+        PushNotificationPayload::new(
+            title,
+            message,
+            notification_type,
+            self.url.as_deref(),
+            None,
+            None,
+        )
     }
 }
 
@@ -271,6 +300,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_notify_with_type() {
+        let db = setup_db().await;
+        let tool = NotifyTool::new(db, "/tmp/fake-vapid.pem", None);
+
+        let result = tool.call(r#"{"message": "test", "type": "alert"}"#).await;
+
+        // Should fail with no subscriptions, not with parse error
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert!(err.downcast_ref::<RecoverableToolError>().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_notify_with_unknown_type_returns_error() {
+        let db = setup_db().await;
+        let tool = NotifyTool::new(db, "/tmp/fake-vapid.pem", None);
+
+        let result = tool.call(r#"{"message": "test", "type": "bogus"}"#).await;
+
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        let recoverable = err
+            .downcast_ref::<RecoverableToolError>()
+            .expect("unknown type should be a recoverable parse error");
+        assert!(recoverable.message.contains("Invalid tool arguments"));
+    }
+
+    #[tokio::test]
+    async fn test_payload_uses_type_icon() {
+        let db = setup_db().await;
+        let tool = NotifyTool::new(db, "/tmp/fake-vapid.pem", None);
+        let payload = tool.payload("Title", "Body", NotificationType::Alert);
+        let json = serde_json::to_value(&payload).unwrap();
+        assert_eq!(json["type"], "alert");
+        assert_eq!(json["icon"], "/icons/notification-alert.png");
+    }
+
+    #[tokio::test]
     async fn test_notify_tool_function_name() {
         let db = setup_db().await;
         let tool = NotifyTool::new(db, "/tmp/fake-vapid.pem", None);
@@ -282,7 +349,7 @@ mod tests {
         let db = setup_db().await;
         let url = "http://localhost:2222/chat/?session_id=session-123";
         let tool = NotifyTool::new(db, "/tmp/fake-vapid.pem", Some(url));
-        let payload = tool.payload("Title", "Body");
+        let payload = tool.payload("Title", "Body", NotificationType::General);
         let json = serde_json::to_value(&payload).unwrap();
         assert_eq!(json["data"]["url"], url);
     }
@@ -291,7 +358,7 @@ mod tests {
     async fn test_payload_without_url_defaults_to_app_base() {
         let db = setup_db().await;
         let tool = NotifyTool::new(db, "/tmp/fake-vapid.pem", None);
-        let payload = tool.payload("Title", "Body");
+        let payload = tool.payload("Title", "Body", NotificationType::General);
         let json = serde_json::to_value(&payload).unwrap();
         assert_eq!(json["data"]["url"], "/");
     }
@@ -302,7 +369,7 @@ mod tests {
         let url = "http://localhost:2222/chat/?session_id=run-1";
         let conf = tool_config(db, Some(url));
         let tool = NotifyTool::from_config(&conf).unwrap();
-        let payload = tool.payload("Title", "Body");
+        let payload = tool.payload("Title", "Body", NotificationType::General);
         let json = serde_json::to_value(&payload).unwrap();
         assert_eq!(json["data"]["url"], url);
     }
@@ -312,7 +379,7 @@ mod tests {
         let db = setup_db().await;
         let conf = tool_config(db, None);
         let tool = NotifyTool::from_config(&conf).unwrap();
-        let payload = tool.payload("Title", "Body");
+        let payload = tool.payload("Title", "Body", NotificationType::General);
         let json = serde_json::to_value(&payload).unwrap();
         assert_eq!(json["data"]["url"], "/");
     }
@@ -343,5 +410,14 @@ mod tests {
 
         let title = &properties["title"];
         assert_eq!(title["type"], "string");
+
+        let notification_type = &properties["type"];
+        assert_eq!(notification_type["type"], "string");
+        let allowed = notification_type["enum"]
+            .as_array()
+            .expect("type enum should be an array");
+        assert!(allowed.contains(&serde_json::json!("general")));
+        assert!(allowed.contains(&serde_json::json!("chat")));
+        assert!(allowed.contains(&serde_json::json!("alert")));
     }
 }
