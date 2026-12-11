@@ -202,14 +202,14 @@ latest schema.
   lazily connected `McpManager` cached in `AppState`
 - `tool.rs` - `McpTool`, which adapts an MCP tool definition to an OpenAI
   function tool (server-prefixed names, raw JSON Schema parameters)
-- The Google Workspace Gmail MCP server is a preset: `HQ_GMAIL_MCP_URL` is
-  required, and setting `HQ_GMAIL_MCP_ACCOUNT` to an account connected by
-  `hq auth` enables the tools (the client mints an access token from the stored
-  refresh token). The OAuth client must have **Use this client for an
+- The Google Workspace Gmail MCP server is always configured. Both
+  `HQ_GMAIL_MCP_ACCOUNT` (an account connected by `hq auth`) and
+  `HQ_GMAIL_MCP_URL` are required; the client mints an access token from the
+  stored refresh token. The OAuth client must have **Use this client for an
   AI-powered agent** enabled and the `gmailmcp.googleapis.com` service enabled
   in the Google Cloud project.
 - MCP tools are appended to the chat tool list on demand; an unreachable
-  server logs a warning and is skipped.
+  server logs an error and the turn continues without its tools.
 
 ### API Server (`crates/api/src/`)
 Routes built with Axum:
@@ -286,7 +286,7 @@ Subcommands via clap: `init`, `migrate`, `serve`, `index`, `rebuild`, `query`, `
 | `HQ_LOCAL_DECISION_MODEL` | Decisions API model (default: `HQ_LOCAL_LLM_MODEL`) |
 | `HQ_NOTES_REPO_URL` | Git repo URL for notes |
 | `HQ_GMAIL_CLIENT_ID/SECRET` | Gmail OAuth credentials |
-| `HQ_GMAIL_MCP_ACCOUNT` | Gmail account whose stored token authenticates the Gmail MCP server (unset disables MCP tools) |
+| `HQ_GMAIL_MCP_ACCOUNT` | Gmail account whose stored token authenticates the Gmail MCP server (required) |
 | `HQ_GMAIL_MCP_URL` | Gmail MCP endpoint (required) |
 | `HQ_VAPID_KEY_PATH` | Web push notification keys |
 

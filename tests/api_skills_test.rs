@@ -209,7 +209,7 @@ This skill has scripts and references.
             note_search_api_url: String::from("http://localhost:2222"),
             gmail_api_client_id: String::from("test_client_id"),
             gmail_api_client_secret: String::from("test_client_secret"),
-            gmail_mcp_account: None,
+            gmail_mcp_account: String::from("test@example.com"),
             gmail_mcp_url: String::from("https://gmailmcp.googleapis.com/mcp/v1"),
             google_search_api_key: String::from("test_google_search_key"),
             google_search_cx_id: String::from("test_cx_id"),

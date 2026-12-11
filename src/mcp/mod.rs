@@ -24,7 +24,6 @@ mod tool;
 
 pub use tool::McpTool;
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -276,15 +275,15 @@ fn format_tool_result(result: CallToolResult) -> String {
     }
 }
 
-/// Connects to the configured MCP servers on demand and caches each connection.
+/// Connects to the Gmail MCP server on demand and caches the connection.
 ///
 /// Connections are created lazily so server startup stays cheap, and are
 /// refreshed periodically because the Gmail access token embedded in the
 /// transport header expires.
 pub struct McpManager {
-    servers: Vec<McpServer>,
+    server: McpServer,
     db: Connection,
-    cache: Mutex<HashMap<String, CachedClient>>,
+    cache: Mutex<Option<CachedClient>>,
 }
 
 struct CachedClient {
@@ -301,88 +300,75 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 impl McpManager {
     /// Build the manager from application configuration.
-    ///
-    /// MCP is opt-in: no servers are configured unless `HQ_GMAIL_MCP_ACCOUNT`
-    /// names the Gmail account whose stored token should be used.
     pub fn from_config(db: Connection, config: &AppConfig) -> Self {
-        let servers = config
-            .gmail_mcp_account
-            .as_ref()
-            .map(|account| McpServer::Gmail {
-                account: account.clone(),
-                url: config.gmail_mcp_url.clone(),
-                client_id: config.gmail_api_client_id.clone(),
-                client_secret: config.gmail_api_client_secret.clone(),
-            })
-            .into_iter()
-            .collect();
+        let server = McpServer::Gmail {
+            account: config.gmail_mcp_account.clone(),
+            url: config.gmail_mcp_url.clone(),
+            client_id: config.gmail_api_client_id.clone(),
+            client_secret: config.gmail_api_client_secret.clone(),
+        };
 
         Self {
-            servers,
+            server,
             db,
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new(None),
         }
     }
 
-    /// Whether any MCP server is configured.
-    pub fn is_enabled(&self) -> bool {
-        !self.servers.is_empty()
-    }
-
-    /// Resolve the tools of every configured server.
+    /// Resolve the Gmail MCP tools.
     ///
-    /// A server that is unreachable is logged and skipped so a transient MCP
+    /// A failed connection is logged and yields no tools so a transient MCP
     /// failure never breaks a chat turn.
     pub async fn tools(&self) -> Vec<BoxedToolCall> {
-        let mut tools = Vec::new();
+        let (client, definitions) = match self.tools_for().await {
+            Ok(tools) => tools,
+            Err(error) => {
+                tracing::error!(
+                    "MCP server '{}' is unavailable: {error:#}",
+                    self.server.name()
+                );
+                return Vec::new();
+            }
+        };
 
-        for server in &self.servers {
-            let (client, definitions) = match self.tools_for(server).await {
-                Ok(tools) => tools,
-                Err(error) => {
-                    tracing::warn!("MCP server '{}' is unavailable: {error:#}", server.name());
-                    continue;
-                }
-            };
-
-            tools.extend(definitions.into_iter().map(|definition| {
-                Box::new(McpTool::new(client.clone(), definition)) as BoxedToolCall
-            }));
-        }
-
-        tools
+        definitions
+            .into_iter()
+            .map(|definition| Box::new(McpTool::new(client.clone(), definition)) as BoxedToolCall)
+            .collect()
     }
 
-    /// The cached client and tool definitions for `server`, connecting and
-    /// listing tools if the cache is empty or stale.
-    async fn tools_for(&self, server: &McpServer) -> Result<(McpClient, Vec<McpToolDefinition>)> {
+    /// The cached client and tool definitions, connecting and listing tools if
+    /// the cache is empty or stale.
+    async fn tools_for(&self) -> Result<(McpClient, Vec<McpToolDefinition>)> {
         let mut cache = self.cache.lock().await;
 
-        if let Some(cached) = cache.get(server.name())
+        if let Some(cached) = cache.as_ref()
             && cached.connected_at.elapsed() < CLIENT_TTL
         {
             return Ok((cached.client.clone(), cached.definitions.clone()));
         }
 
-        let client = tokio::time::timeout(CONNECT_TIMEOUT, server.connect(&self.db))
+        let client = tokio::time::timeout(CONNECT_TIMEOUT, self.server.connect(&self.db))
             .await
-            .map_err(|_| anyhow!("timed out connecting to MCP server '{}'", server.name()))??;
+            .map_err(|_| {
+                anyhow!(
+                    "timed out connecting to MCP server '{}'",
+                    self.server.name()
+                )
+            })??;
         let definitions = tokio::time::timeout(CONNECT_TIMEOUT, client.list_tools())
             .await
             .map_err(|_| {
                 anyhow!(
                     "timed out listing tools from MCP server '{}'",
-                    server.name()
+                    self.server.name()
                 )
             })??;
-        cache.insert(
-            server.name().to_string(),
-            CachedClient {
-                client: client.clone(),
-                definitions: definitions.clone(),
-                connected_at: Instant::now(),
-            },
-        );
+        *cache = Some(CachedClient {
+            client: client.clone(),
+            definitions: definitions.clone(),
+            connected_at: Instant::now(),
+        });
         Ok((client, definitions))
     }
 }
