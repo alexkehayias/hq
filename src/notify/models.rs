@@ -111,9 +111,9 @@ pub struct PushNotificationPayload {
 
 impl PushNotificationPayload {
     pub fn new(
+        notification_type: NotificationType,
         title: &str,
         body: &str,
-        notification_type: NotificationType,
         url: Option<&str>,
         actions: Option<Vec<PushNotificationAction>>,
         tag: Option<&str>,
@@ -154,7 +154,7 @@ mod tests {
     #[test]
     fn payload_carries_type_and_icon() {
         let payload =
-            PushNotificationPayload::new("Title", "Body", NotificationType::Chat, None, None, None);
+            PushNotificationPayload::new(NotificationType::Chat, "Title", "Body", None, None, None);
         let json = serde_json::to_value(&payload).unwrap();
         assert_eq!(json["type"], "chat");
         assert_eq!(json["icon"], "/icons/notification-chat.png");
@@ -163,9 +163,9 @@ mod tests {
     #[test]
     fn payload_defaults_to_general() {
         let payload = PushNotificationPayload::new(
+            NotificationType::default(),
             "Title",
             "Body",
-            NotificationType::default(),
             None,
             None,
             None,

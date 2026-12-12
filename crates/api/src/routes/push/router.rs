@@ -70,9 +70,9 @@ async fn send_notification(
         .unwrap_or_default();
 
     let notification_payload = PushNotificationPayload::new(
+        payload.notification_type,
         "Notification",
         &payload.message,
-        payload.notification_type,
         None,
         None,
         Some("index_updated"),

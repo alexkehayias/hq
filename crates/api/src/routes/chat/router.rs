@@ -851,9 +851,9 @@ async fn chat_handler(
                     let session_id_for_notify = session_id.clone();
                     tokio::spawn(async move {
                         let payload = PushNotificationPayload::new(
+                            NotificationType::Chat,
                             "New chat response",
                             "New response after you disconnected.",
-                            NotificationType::Chat,
                             Some(&format!("/chat/?session_id={session_id_for_notify}")),
                             None,
                             None,

@@ -71,9 +71,9 @@ impl ToolCall for NotifyTool {
         );
 
         let payload = self.payload(
+            fn_args.r#type,
             fn_args.title.as_deref().unwrap_or("Notification"),
             &fn_args.message,
-            fn_args.r#type,
         );
 
         let failed_subscriptions =
@@ -171,14 +171,14 @@ impl NotifyTool {
     /// The push payload for a notification, linking to this tool's URL.
     fn payload(
         &self,
+        notification_type: NotificationType,
         title: &str,
         message: &str,
-        notification_type: NotificationType,
     ) -> PushNotificationPayload {
         PushNotificationPayload::new(
+            notification_type,
             title,
             message,
-            notification_type,
             self.url.as_deref(),
             None,
             None,
@@ -331,7 +331,7 @@ mod tests {
     async fn test_payload_uses_type_icon() {
         let db = setup_db().await;
         let tool = NotifyTool::new(db, "/tmp/fake-vapid.pem", None);
-        let payload = tool.payload("Title", "Body", NotificationType::Alert);
+        let payload = tool.payload(NotificationType::Alert, "Title", "Body");
         let json = serde_json::to_value(&payload).unwrap();
         assert_eq!(json["type"], "alert");
         assert_eq!(json["icon"], "/icons/notification-alert.png");
@@ -349,7 +349,7 @@ mod tests {
         let db = setup_db().await;
         let url = "http://localhost:2222/chat/?session_id=session-123";
         let tool = NotifyTool::new(db, "/tmp/fake-vapid.pem", Some(url));
-        let payload = tool.payload("Title", "Body", NotificationType::General);
+        let payload = tool.payload(NotificationType::General, "Title", "Body");
         let json = serde_json::to_value(&payload).unwrap();
         assert_eq!(json["data"]["url"], url);
     }
@@ -358,7 +358,7 @@ mod tests {
     async fn test_payload_without_url_defaults_to_app_base() {
         let db = setup_db().await;
         let tool = NotifyTool::new(db, "/tmp/fake-vapid.pem", None);
-        let payload = tool.payload("Title", "Body", NotificationType::General);
+        let payload = tool.payload(NotificationType::General, "Title", "Body");
         let json = serde_json::to_value(&payload).unwrap();
         assert_eq!(json["data"]["url"], "/");
     }
@@ -369,7 +369,7 @@ mod tests {
         let url = "http://localhost:2222/chat/?session_id=run-1";
         let conf = tool_config(db, Some(url));
         let tool = NotifyTool::from_config(&conf).unwrap();
-        let payload = tool.payload("Title", "Body", NotificationType::General);
+        let payload = tool.payload(NotificationType::General, "Title", "Body");
         let json = serde_json::to_value(&payload).unwrap();
         assert_eq!(json["data"]["url"], url);
     }
@@ -379,7 +379,7 @@ mod tests {
         let db = setup_db().await;
         let conf = tool_config(db, None);
         let tool = NotifyTool::from_config(&conf).unwrap();
-        let payload = tool.payload("Title", "Body", NotificationType::General);
+        let payload = tool.payload(NotificationType::General, "Title", "Body");
         let json = serde_json::to_value(&payload).unwrap();
         assert_eq!(json["data"]["url"], "/");
     }
