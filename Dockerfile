@@ -30,8 +30,6 @@ ENV CARGO_TARGET_DIR=/target
 ## (Dokku server is linux/amd64, but colima on Apple Silicon is arm64)
 RUN dpkg --add-architecture amd64 && \
     apt-get update && apt-get install -y --no-install-recommends \
-    libssl-dev \
-    libssl-dev:amd64 \
     pkg-config \
     clang \
     gcc-x86-64-linux-gnu \
