@@ -47,8 +47,8 @@ use hq::core::AppConfig;
 use hq::loops::db::workspace_id_for_session;
 use hq::loops::supervisor::LoopSupervisorConfig;
 use hq::notify::{
-    PushNotificationPayload, broadcast_push_notification, find_all_notification_subscriptions,
-    mark_push_subscription_invalid,
+    NotificationType, PushNotificationPayload, broadcast_push_notification,
+    find_all_notification_subscriptions, mark_push_subscription_invalid,
 };
 use hq::openai::{BoxedToolCall, Message, Role};
 use hq::search::index_chat_messages;
@@ -851,6 +851,7 @@ async fn chat_handler(
                     let session_id_for_notify = session_id.clone();
                     tokio::spawn(async move {
                         let payload = PushNotificationPayload::new(
+                            NotificationType::Chat,
                             "New chat response",
                             "New response after you disconnected.",
                             Some(&format!("/chat/?session_id={session_id_for_notify}")),

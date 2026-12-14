@@ -70,6 +70,7 @@ async fn send_notification(
         .unwrap_or_default();
 
     let notification_payload = PushNotificationPayload::new(
+        payload.notification_type,
         "Notification",
         &payload.message,
         None,

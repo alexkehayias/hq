@@ -4,7 +4,7 @@
 // changes: the new bytes make the browser install this worker, and `activate`
 // deletes the stale cache. This is how installed PWAs get updates without a
 // reinstall.
-const CACHE_NAME = 'my-pwa-cache-v28';
+const CACHE_NAME = 'my-pwa-cache-v29';
 
 // Everything the app shell needs, precached on install. `cache.addAll` is
 // all-or-nothing — a single 404 aborts the install — so keep this in sync with
@@ -25,6 +25,11 @@ const urlsToCache = [
   '/favicon.ico',
   '/icon512_maskable.png',
   '/icon512_rounded.png',
+  '/icons/notification-alert.png',
+  '/icons/notification-chat.png',
+  '/icons/notification-general.png',
+  '/icons/notification-loop.png',
+  '/icons/notification-task.png',
 
   // Shared components
   '/components/index.js',
@@ -201,6 +206,11 @@ self.addEventListener('push', (event) => {
   event.waitUntil(handlePushNotification(event));
 });
 
+// The payload carries the icon for its notification type (see
+// hq::notify::NotificationType). Fall back to the general icon when an older
+// server omits it.
+const DEFAULT_NOTIFICATION_ICON = '/icons/notification-general.png';
+
 async function handlePushNotification(event) {
   // A payload can be text or a json object
 
@@ -208,27 +218,26 @@ async function handlePushNotification(event) {
   let options;
 
   try {
-    payload = await event.data.json();
+    const payload = await event.data.json();
     title = payload.title;
     options = {
       body: payload.body,
+      icon: payload.icon || DEFAULT_NOTIFICATION_ICON,
       data: payload.data,
     };
-    isJson = true;
   } catch (_) {
+    let text;
     try {
-      const text = await event.data.text();
-      const _title = text;
-      options = {
-        body: text,
-        icon: 'icon.png',
-        badge: 'badge.png',
-      };
-      return;
+      text = await event.data.text();
     } catch (e) {
       console.error('Failed to read push data as text', e);
       return;
     }
+    title = text;
+    options = {
+      body: text,
+      icon: DEFAULT_NOTIFICATION_ICON,
+    };
   }
   await self.registration.showNotification(title, options);
 }

@@ -1,9 +1,17 @@
 use sqlite_vec::sqlite3_vec_init;
 use std::os::raw::c_char;
+use std::sync::Once;
 use std::time::Duration;
 use tokio_rusqlite::{Connection, ffi::sqlite3_auto_extension, rusqlite};
 
 pub mod migrations;
+
+/// How long a connection waits for a write lock before returning SQLITE_BUSY.
+///
+/// The container migrates the database before starting the server while the
+/// previous container may still be serving requests, so commands that write
+/// should wait briefly instead of failing immediately.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Initialize the db by running all pending migrations.
 ///
@@ -14,8 +22,18 @@ pub fn initialize_db(db: &rusqlite::Connection) -> Result<(), migrations::Migrat
     Ok(())
 }
 
-pub async fn async_db(path_to_db_file: &str) -> anyhow::Result<Connection, anyhow::Error> {
-    unsafe {
+/// Path to the SQLite file for a storage root's `db` directory.
+pub fn db_file_path(path_to_db_dir: &str) -> String {
+    format!("{path_to_db_dir}/vector.db")
+}
+
+/// Register sqlite-vec as an auto-extension for every connection opened in
+/// this process.
+///
+/// `sqlite3_auto_extension` is process-global, so this only registers once.
+fn register_sqlite_vec() {
+    static REGISTER: Once = Once::new();
+    REGISTER.call_once(|| unsafe {
         sqlite3_auto_extension(Some(std::mem::transmute::<
             *const (),
             unsafe extern "C" fn(
@@ -24,14 +42,24 @@ pub async fn async_db(path_to_db_file: &str) -> anyhow::Result<Connection, anyho
                 *const tokio_rusqlite::ffi::sqlite3_api_routines,
             ) -> i32,
         >(sqlite3_vec_init as *const ())));
-    }
-    let db = Connection::open(format!("{}/vector.db", path_to_db_file)).await?;
+    });
+}
 
-    // The container migrates the database before starting the server while the
-    // previous container may still be serving requests. Wait briefly for a
-    // write lock instead of failing the deploy immediately with SQLITE_BUSY.
-    db.call(|conn| conn.busy_timeout(Duration::from_secs(5)))
-        .await?;
+/// Open the hq database synchronously, with sqlite-vec loaded.
+///
+/// This gives callers the same file access and extensions as [`async_db`],
+/// for code that needs a blocking connection (e.g. an interactive shell).
+pub fn open_db(path_to_db_dir: &str) -> anyhow::Result<rusqlite::Connection> {
+    register_sqlite_vec();
+    let db = rusqlite::Connection::open(db_file_path(path_to_db_dir))?;
+    db.busy_timeout(BUSY_TIMEOUT)?;
+    Ok(db)
+}
+
+pub async fn async_db(path_to_db_dir: &str) -> anyhow::Result<Connection, anyhow::Error> {
+    register_sqlite_vec();
+    let db = Connection::open(db_file_path(path_to_db_dir)).await?;
+    db.call(|conn| conn.busy_timeout(BUSY_TIMEOUT)).await?;
 
     Ok(db)
 }
