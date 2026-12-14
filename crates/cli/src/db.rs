@@ -161,7 +161,7 @@ fn execute_statement(conn: &Connection, sql: &str) -> Result<()> {
         return Ok(());
     }
 
-    let columns: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+    let columns: Vec<String> = stmt.column_names().map(|s| s.to_string()).collect();
     let mut rows: Vec<Vec<String>> = Vec::new();
     {
         let mut query = stmt.query([])?;
