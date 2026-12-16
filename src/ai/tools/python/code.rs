@@ -506,10 +506,11 @@ mod tests {
         let workspace = std::env::temp_dir()
             .join("workspace")
             .join(Uuid::new_v4().to_string());
-        let tool = CodeModeTool::build(workspace, vec![named_echo_tool("notify")], used).unwrap();
+        let tool =
+            CodeModeTool::build(workspace, vec![named_echo_tool("save_skill")], used).unwrap();
 
         let err = tool
-            .call(r#"{"code": "tools.notify(value=\"x\")"}"#)
+            .call(r#"{"code": "tools.save_skill(value=\"x\")"}"#)
             .await
             .unwrap_err();
 
