@@ -5,6 +5,7 @@
 //! implementation is built directly on RustCrypto primitives (`p256`,
 //! `aes-gcm`, `hkdf`, `sha2`) so the transport stays on `reqwest`/rustls.
 
+use std::net::IpAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aes_gcm::{Aes128Gcm, KeyInit, Nonce, aead::Aead};
@@ -161,9 +162,49 @@ fn private_key_pem(pem: &str) -> Result<&str> {
     bail!("no PEM-encoded P-256 private key found")
 }
 
+/// Validates a push subscription endpoint before it is stored or used.
+///
+/// Browsers only produce `https` endpoints on public DNS hosts. Rejecting
+/// everything else keeps an unauthenticated client from pointing the
+/// notification sender at internal services (SSRF).
+pub fn validate_endpoint(endpoint: &str) -> Result<Url> {
+    let url = Url::parse(endpoint).context("invalid push endpoint")?;
+    if url.scheme() != "https" {
+        bail!("push endpoint must use https, not {}", url.scheme());
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| anyhow!("push endpoint has no host"))?;
+    // `host_str` keeps the brackets around IPv6 literals and may keep a
+    // trailing dot on a name; normalize both before classifying the host.
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host)
+        .trim_end_matches('.');
+    if host.parse::<IpAddr>().is_ok() {
+        bail!("push endpoint must use a DNS name, not an IP address");
+    }
+    if is_local_host(host) {
+        bail!("push endpoint must not be a local host");
+    }
+    Ok(url)
+}
+
+/// Whether `host` names a local or otherwise non-public destination.
+fn is_local_host(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.ends_with(".home.arpa")
+        || host.ends_with(".lan")
+}
+
 /// The `aud` claim: the origin (scheme and host) of the push endpoint.
 fn audience(endpoint: &str) -> Result<String> {
-    let url = Url::parse(endpoint).context("invalid push endpoint")?;
+    let url = validate_endpoint(endpoint)?;
     let host = url
         .host_str()
         .ok_or_else(|| anyhow!("push endpoint has no host"))?;
@@ -390,5 +431,61 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn rejects_valid_base64_that_is_not_a_p256_point() {
+        // A well-formed uncompressed SEC1 encoding whose coordinates (0, 0)
+        // are not on the P-256 curve. Decoding must fail rather than proceed
+        // with an invalid point.
+        let mut bytes = [0u8; PUBLIC_KEY_LENGTH];
+        bytes[0] = 0x04;
+        let p256dh = URL_SAFE_NO_PAD.encode(bytes);
+        assert!(encrypt_payload(&p256dh, "BTBZMqHH6r4Tts7J_aSIgg", b"hi").is_err());
+    }
+
+    #[test]
+    fn accepts_public_https_push_endpoints() {
+        for endpoint in [
+            "https://fcm.googleapis.com/fcm/send/abc",
+            "https://updates.push.services.mozilla.com/wpush/v2/abc",
+            "https://web.push.apple.com/abc",
+        ] {
+            assert!(validate_endpoint(endpoint).is_ok(), "{endpoint}");
+        }
+    }
+
+    #[test]
+    fn rejects_non_https_push_endpoints() {
+        for endpoint in [
+            "http://fcm.googleapis.com/fcm/send/abc",
+            "ftp://fcm.googleapis.com/",
+        ] {
+            assert!(validate_endpoint(endpoint).is_err(), "{endpoint}");
+        }
+    }
+
+    #[test]
+    fn rejects_ip_and_local_push_endpoints() {
+        for endpoint in [
+            "https://169.254.169.254/latest/meta-data/",
+            "https://127.0.0.1/",
+            "https://127.0.0.1./",
+            "https://[::1]/",
+            "https://localhost/",
+            "https://localhost./",
+            "https://push.localhost/",
+            "https://metadata.google.internal/",
+            "https://printer.local/",
+            "https://router.lan/",
+        ] {
+            assert!(validate_endpoint(endpoint).is_err(), "{endpoint}");
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_push_endpoints() {
+        assert!(validate_endpoint("not a url").is_err());
+        assert!(validate_endpoint("https://").is_err());
     }
 }

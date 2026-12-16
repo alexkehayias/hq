@@ -5,6 +5,7 @@ pub use db::*;
 pub use models::*;
 
 use anyhow::Error;
+pub use web_push::validate_endpoint;
 use web_push::{CONTENT_ENCODING, VapidKey, encrypt_payload};
 
 /// How long the push service should retain an undelivered message (4 weeks).
@@ -26,6 +27,14 @@ pub async fn send_push_notification(
     auth: String,
     payload: PushNotificationPayload,
 ) -> PushSendResult {
+    // Reject endpoints that aren't public HTTPS URLs before doing any crypto or
+    // network work. The stored subscription can never become valid, so report
+    // it as invalid rather than retrying forever.
+    if let Err(e) = validate_endpoint(&endpoint) {
+        tracing::warn!("Dropping push subscription with invalid endpoint {endpoint}: {e:#}");
+        return PushSendResult::InvalidSubscription;
+    }
+
     // Read the VAPID signing material from the PEM file
     let pem_bytes = match tokio::fs::read(&vapid_private_pem_path).await {
         Ok(b) => b,
@@ -50,8 +59,17 @@ pub async fn send_push_notification(
     };
 
     // Send with reqwest so the transport uses rustls/aws-lc-rs (post-quantum
-    // key exchange) rather than native-tls or curl.
-    let request = reqwest::Client::new()
+    // key exchange) rather than native-tls or curl. Push services never
+    // redirect, so refusing redirects stops a malicious endpoint from
+    // bouncing the request to an internal URL.
+    let client = match reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        Ok(client) => client,
+        Err(e) => return PushSendResult::RetryableError(Error::new(e)),
+    };
+    let request = client
         .post(&endpoint)
         .header("TTL", PUSH_TTL_SECONDS.to_string())
         .header(reqwest::header::CONTENT_ENCODING, CONTENT_ENCODING)
@@ -121,4 +139,32 @@ pub async fn broadcast_push_notification(
     }
 
     failed_subscriptions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An unsafe endpoint is permanent: report it as invalid so the caller
+    /// drops the subscription instead of retrying, and never reach the network.
+    #[tokio::test]
+    async fn rejects_unsafe_endpoint_before_sending() {
+        let result = send_push_notification(
+            "unused-vapid-key".to_string(),
+            "http://169.254.169.254/latest/meta-data/".to_string(),
+            "p256dh".to_string(),
+            "auth".to_string(),
+            PushNotificationPayload::new(
+                NotificationType::General,
+                "title",
+                "body",
+                None,
+                None,
+                None,
+            ),
+        )
+        .await;
+
+        assert!(matches!(result, PushSendResult::InvalidSubscription));
+    }
 }
