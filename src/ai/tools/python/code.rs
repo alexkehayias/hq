@@ -502,14 +502,15 @@ mod tests {
     #[tokio::test]
     async fn security_rules_apply_to_nested_calls() {
         let mut used = HashSet::new();
-        used.insert("view_website".to_string());
+        used.insert("web_search".to_string());
         let workspace = std::env::temp_dir()
             .join("workspace")
             .join(Uuid::new_v4().to_string());
-        let tool = CodeModeTool::build(workspace, vec![named_echo_tool("notify")], used).unwrap();
+        let tool =
+            CodeModeTool::build(workspace, vec![named_echo_tool("save_skill")], used).unwrap();
 
         let err = tool
-            .call(r#"{"code": "tools.notify(value=\"x\")"}"#)
+            .call(r#"{"code": "tools.save_skill(value=\"x\")"}"#)
             .await
             .unwrap_err();
 

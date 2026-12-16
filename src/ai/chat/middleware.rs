@@ -220,6 +220,11 @@ impl Default for ToolSecurityMiddleware {
     /// consuming loop is configured with, not the act of emitting. Guarding the
     /// producer would make channels useless for the case they exist for —
     /// reading external content and publishing it.
+    ///
+    /// The `notify` tool is intentionally not guarded: the notification's URL
+    /// is fixed by the server (the chat session or loop run it belongs to),
+    /// and the agent only supplies text, so untrusted content cannot redirect
+    /// the user to an attacker-controlled destination.
     fn default() -> Self {
         Self::new(default_tool_security_rules())
     }
@@ -235,17 +240,6 @@ pub fn default_tool_security_rules() -> Vec<ToolCallRule> {
         // where it becomes trusted instructions in future sessions.
         ToolCallRule {
             target: "save_skill".to_string(),
-            blocked_after: vec![
-                "view_website".to_string(),
-                "web_search".to_string(),
-                "get_unread_emails".to_string(),
-                "search_emails".to_string(),
-            ],
-        },
-        // Don't let a webpage or email steer the agent into pushing
-        // a notification to the user's devices (phishing).
-        ToolCallRule {
-            target: "notify".to_string(),
             blocked_after: vec![
                 "view_website".to_string(),
                 "web_search".to_string(),
@@ -823,8 +817,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_security_rejects_notify_after_email() {
+    async fn test_security_allows_notify_after_email() {
         let mw = ToolSecurityMiddleware::default();
+        // notify is not guarded: the notification URL is fixed by the
+        // server, so email content cannot redirect the user elsewhere.
         let transcript = vec![
             Message::new(Role::User, "check inbox"),
             Message::new_tool_call_request(vec![FunctionCall {
@@ -847,8 +843,33 @@ mod tests {
         ];
         let action = mw.before_tool_calls(&transcript).await;
         assert!(
-            matches!(action, MiddlewareAction::Reject(_)),
-            "Expected Reject for notify after email, got {action:?}",
+            matches!(action, MiddlewareAction::Continue),
+            "Expected Continue for notify after email, got {action:?}",
+        );
+    }
+
+    #[tokio::test]
+    async fn test_security_allows_notify_after_view_website() {
+        let mw = ToolSecurityMiddleware::default();
+        // notify is not guarded at all, so viewing a page must not
+        // block it.
+        let transcript = vec![
+            Message::new(Role::User, "watch this page"),
+            Message::new_tool_call_request(vec![view_website_call("call_1")]),
+            Message::new_tool_call_response("page content", "call_1"),
+            Message::new_tool_call_request(vec![FunctionCall {
+                function: crate::openai::FunctionCallFn {
+                    name: "notify".into(),
+                    arguments: r#"{"message":"page changed"}"#.into(),
+                },
+                id: "call_2".into(),
+                r#type: "function".into(),
+            }]),
+        ];
+        let action = mw.before_tool_calls(&transcript).await;
+        assert!(
+            matches!(action, MiddlewareAction::Continue),
+            "Expected Continue for notify after view_website, got {action:?}",
         );
     }
 
