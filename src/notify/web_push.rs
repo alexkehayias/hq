@@ -11,15 +11,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use aes_gcm::{Aes128Gcm, KeyInit, Nonce, aead::Aead};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use getrandom::SysRng;
+use getrandom::rand_core::{Rng, UnwrapErr};
 use hkdf::Hkdf;
 use p256::{
     PublicKey, SecretKey,
     ecdh::diffie_hellman,
     ecdsa::{Signature, SigningKey, signature::Signer},
-    elliptic_curve::sec1::ToEncodedPoint,
-    pkcs8::DecodePrivateKey,
+    elliptic_curve::{Generate, sec1::ToSec1Point},
 };
-use rand_core::{OsRng, RngCore};
 use reqwest::Url;
 use sha2::Sha256;
 
@@ -51,8 +51,7 @@ impl VapidKey {
     pub fn from_pem(pem: &[u8]) -> Result<Self> {
         let pem = std::str::from_utf8(pem).context("VAPID key is not valid UTF-8")?;
         let block = private_key_pem(pem)?;
-        let secret_key = SecretKey::from_sec1_pem(block)
-            .or_else(|_| SecretKey::from_pkcs8_pem(block))
+        let secret_key = SecretKey::from_pem(block)
             .context("VAPID key is not a valid P-256 SEC1 or PKCS#8 private key")?;
         Ok(Self {
             signing_key: SigningKey::from(&secret_key),
@@ -61,11 +60,7 @@ impl VapidKey {
 
     /// The uncompressed public key bytes sent in the `k=` VAPID parameter.
     pub fn public_key(&self) -> Vec<u8> {
-        self.signing_key
-            .verifying_key()
-            .to_encoded_point(false)
-            .as_bytes()
-            .to_vec()
+        self.signing_key.verifying_key().to_sec1_bytes().into_vec()
     }
 
     /// Builds the `Authorization` header value for a push request to `endpoint`.
@@ -131,9 +126,10 @@ pub fn encrypt_payload(p256dh: &str, auth: &str, plaintext: &[u8]) -> Result<Vec
     let receiver_public = PublicKey::from_sec1_bytes(&receiver_public_bytes)
         .map_err(|_| anyhow!("invalid p256dh public key"))?;
 
-    let sender_secret = SecretKey::random(&mut OsRng);
+    let mut rng = UnwrapErr(SysRng);
+    let sender_secret = SecretKey::generate_from_rng(&mut rng);
     let mut salt = [0u8; SALT_LENGTH];
-    OsRng.fill_bytes(&mut salt);
+    rng.fill_bytes(&mut salt);
 
     let padding = PADDING_BLOCK_SIZE - (plaintext.len() % PADDING_BLOCK_SIZE);
     encrypt_aes128gcm(
@@ -221,9 +217,9 @@ fn encrypt_aes128gcm(
     sender_secret: &SecretKey,
     padding: usize,
 ) -> Result<Vec<u8>> {
-    let receiver_public_bytes = receiver_public.to_encoded_point(false);
+    let receiver_public_bytes = receiver_public.to_sec1_point(false);
     let sender_public = sender_secret.public_key();
-    let sender_public_bytes = sender_public.to_encoded_point(false);
+    let sender_public_bytes = sender_public.to_sec1_point(false);
     debug_assert_eq!(sender_public_bytes.len(), PUBLIC_KEY_LENGTH);
 
     let shared_secret = diffie_hellman(
