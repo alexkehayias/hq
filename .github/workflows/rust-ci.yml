@@ -59,8 +59,7 @@ jobs:
     # when an advisory's only fix is newer than that, re-run with
     # CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow.
     - name: Audit dependencies
-      # Non-blocking for now: the step still shows as failed when advisories are
-      # found, but does not fail the job. Make this blocking once the existing
-      # advisories are resolved.
-      continue-on-error: true
+      # Blocking: any vulnerability advisory fails the job. Unmaintained-crate
+      # warnings do not fail it (cargo audit exits 0 for warnings); add
+      # `--deny warnings` here if those should block too.
       run: cargo audit
