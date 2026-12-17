@@ -5,7 +5,7 @@
 //!
 //! The Google Workspace Gmail MCP server is a first-class preset. It is a
 //! remote [Streamable HTTP] server that authenticates with a Google OAuth
-//! access token. Rather than implementing a second OAuth flow, [`McpServer::Gmail`]
+//! access token. Rather than implementing a second OAuth flow, the manager
 //! reuses the refresh token stored by `hq auth` to mint a short-lived access
 //! token for the server.
 //!
@@ -34,10 +34,9 @@ use rmcp::model::{
     ContentBlock, Implementation,
 };
 use rmcp::service::{RunningService, ServiceExt};
+use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
-use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use serde_json::{Map, Value};
-use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio_rusqlite::Connection;
 
@@ -47,83 +46,42 @@ use crate::openai::BoxedToolCall;
 
 /// How to reach an MCP server.
 pub enum McpTransport {
-    /// Spawn a local MCP server and speak JSON-RPC over its stdin/stdout.
-    Stdio {
-        command: String,
-        args: Vec<String>,
-        env: Vec<(String, String)>,
-    },
     /// Connect to a remote Streamable HTTP MCP server.
     StreamableHttp {
         url: String,
-        /// Value for the `Authorization` header, e.g. `Bearer <token>`.
-        auth_header: Option<String>,
+        /// Bearer token for the `Authorization` header, without the `Bearer `
+        /// prefix (rmcp adds it).
+        auth_token: Option<String>,
     },
 }
 
-/// A configured MCP server that can be connected to on demand.
-pub enum McpServer {
-    /// The Google Workspace Gmail MCP server.
-    ///
-    /// `account` selects which stored Gmail refresh token to mint the access
-    /// token from.
-    Gmail {
-        account: String,
-        url: String,
-        client_id: String,
-        client_secret: String,
-    },
-    /// Any other MCP server reachable over stdio.
-    Stdio {
-        name: String,
-        command: String,
-        args: Vec<String>,
-        env: Vec<(String, String)>,
-    },
+/// The Google Workspace Gmail MCP server.
+///
+/// `account` selects which stored Gmail refresh token to mint the access
+/// token from.
+struct GmailMcpServer {
+    account: String,
+    url: String,
+    client_id: String,
+    client_secret: String,
 }
 
-impl McpServer {
+impl GmailMcpServer {
     /// The server's short name, used to prefix its tools.
-    pub fn name(&self) -> &str {
-        match self {
-            Self::Gmail { .. } => "gmail",
-            Self::Stdio { name, .. } => name,
-        }
-    }
+    const NAME: &'static str = "gmail";
 
     async fn connect(&self, db: &Connection) -> Result<McpClient> {
-        match self {
-            Self::Gmail {
-                account,
-                url,
-                client_id,
-                client_secret,
-            } => {
-                let refresh_token = find_refresh_token(db, account).await?;
-                let token = refresh_access_token(client_id, client_secret, &refresh_token).await?;
-                McpClient::connect(
-                    self.name(),
-                    McpTransport::StreamableHttp {
-                        url: url.clone(),
-                        auth_header: Some(format!("Bearer {}", token.access_token)),
-                    },
-                )
-                .await
-            }
-            Self::Stdio {
-                command, args, env, ..
-            } => {
-                McpClient::connect(
-                    self.name(),
-                    McpTransport::Stdio {
-                        command: command.clone(),
-                        args: args.clone(),
-                        env: env.clone(),
-                    },
-                )
-                .await
-            }
-        }
+        let refresh_token = find_refresh_token(db, &self.account).await?;
+        let token =
+            refresh_access_token(&self.client_id, &self.client_secret, &refresh_token).await?;
+        McpClient::connect(
+            Self::NAME,
+            McpTransport::StreamableHttp {
+                url: self.url.clone(),
+                auth_token: Some(token.access_token),
+            },
+        )
+        .await
     }
 }
 
@@ -152,31 +110,16 @@ impl McpClient {
             Implementation::new("hq", env!("CARGO_PKG_VERSION")),
         );
 
-        let service = match transport {
-            McpTransport::Stdio { command, args, env } => {
-                let mut child = Command::new(&command);
-                child.args(&args);
-                for (key, value) in &env {
-                    child.env(key, value);
-                }
-                let child = TokioChildProcess::new(child)
-                    .with_context(|| format!("failed to spawn MCP server command '{command}'"))?;
-                client_info.serve(child).await.map_err(|error| {
-                    anyhow!("MCP server '{server}' failed to initialize: {error}")
-                })?
-            }
-            McpTransport::StreamableHttp { url, auth_header } => {
-                let mut config = StreamableHttpClientTransportConfig::with_uri(url.clone());
-                if let Some(header) = auth_header {
-                    config = config.auth_header(header);
-                }
-                let transport =
-                    StreamableHttpClientTransport::with_client(reqwest::Client::default(), config);
-                client_info.serve(transport).await.map_err(|error| {
-                    anyhow!("MCP server '{server}' at {url} failed to initialize: {error}")
-                })?
-            }
-        };
+        let McpTransport::StreamableHttp { url, auth_token } = transport;
+        let mut config = StreamableHttpClientTransportConfig::with_uri(url.clone());
+        if let Some(token) = auth_token {
+            config = config.auth_header(token);
+        }
+        let transport =
+            StreamableHttpClientTransport::with_client(reqwest::Client::default(), config);
+        let service = client_info.serve(transport).await.map_err(|error| {
+            anyhow!("MCP server '{server}' at {url} failed to initialize: {error}")
+        })?;
 
         Ok(Self {
             server,
@@ -218,11 +161,15 @@ impl McpClient {
             _ => bail!("MCP tool arguments must be a JSON object"),
         };
 
-        let response = self
-            .service
-            .call_tool_once(CallToolRequestParams::new(name.to_string()).with_arguments(arguments))
-            .await
-            .with_context(|| format!("failed to call MCP tool '{name}'"))?;
+        let response = tokio::time::timeout(
+            CALL_TIMEOUT,
+            self.service.call_tool_once(
+                CallToolRequestParams::new(name.to_string()).with_arguments(arguments),
+            ),
+        )
+        .await
+        .map_err(|_| anyhow!("timed out calling MCP tool '{name}'"))?
+        .with_context(|| format!("failed to call MCP tool '{name}'"))?;
 
         match response {
             CallToolResponse::Complete(result) => Ok(format_tool_result(result)),
@@ -281,9 +228,15 @@ fn format_tool_result(result: CallToolResult) -> String {
 /// refreshed periodically because the Gmail access token embedded in the
 /// transport header expires.
 pub struct McpManager {
-    server: McpServer,
+    server: GmailMcpServer,
     db: Connection,
-    cache: Mutex<Option<CachedClient>>,
+    cache: Mutex<CacheState>,
+}
+
+#[derive(Default)]
+struct CacheState {
+    client: Option<CachedClient>,
+    last_failure: Option<(Instant, String)>,
 }
 
 struct CachedClient {
@@ -295,13 +248,20 @@ struct CachedClient {
 /// Refresh a connection before its one-hour Gmail access token expires.
 const CLIENT_TTL: Duration = Duration::from_secs(45 * 60);
 
-/// Bound the first connect so a down MCP server cannot stall a chat turn.
+/// Bound connecting and listing tools so a down MCP server cannot stall a chat
+/// turn.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Don't hammer a down MCP server on every chat turn.
+const FAILURE_BACKOFF: Duration = Duration::from_secs(60);
+
+/// Bound a single MCP tool call so a stuck server cannot hang a chat turn.
+const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 impl McpManager {
     /// Build the manager from application configuration.
     pub fn from_config(db: Connection, config: &AppConfig) -> Self {
-        let server = McpServer::Gmail {
+        let server = GmailMcpServer {
             account: config.gmail_mcp_account.clone(),
             url: config.gmail_mcp_url.clone(),
             client_id: config.gmail_api_client_id.clone(),
@@ -311,7 +271,7 @@ impl McpManager {
         Self {
             server,
             db,
-            cache: Mutex::new(None),
+            cache: Mutex::new(CacheState::default()),
         }
     }
 
@@ -325,7 +285,7 @@ impl McpManager {
             Err(error) => {
                 tracing::error!(
                     "MCP server '{}' is unavailable: {error:#}",
-                    self.server.name()
+                    GmailMcpServer::NAME
                 );
                 return Vec::new();
             }
@@ -340,36 +300,62 @@ impl McpManager {
     /// The cached client and tool definitions, connecting and listing tools if
     /// the cache is empty or stale.
     async fn tools_for(&self) -> Result<(McpClient, Vec<McpToolDefinition>)> {
-        let mut cache = self.cache.lock().await;
-
-        if let Some(cached) = cache.as_ref()
-            && cached.connected_at.elapsed() < CLIENT_TTL
         {
-            return Ok((cached.client.clone(), cached.definitions.clone()));
+            let cache = self.cache.lock().await;
+            if let Some(cached) = cache.client.as_ref()
+                && cached.connected_at.elapsed() < CLIENT_TTL
+            {
+                return Ok((cached.client.clone(), cached.definitions.clone()));
+            }
+            if let Some((failed_at, error)) = &cache.last_failure
+                && failed_at.elapsed() < FAILURE_BACKOFF
+            {
+                bail!(
+                    "MCP server '{}' is unavailable (last attempt failed: {error})",
+                    GmailMcpServer::NAME
+                );
+            }
         }
 
-        let client = tokio::time::timeout(CONNECT_TIMEOUT, self.server.connect(&self.db))
-            .await
-            .map_err(|_| {
-                anyhow!(
-                    "timed out connecting to MCP server '{}'",
-                    self.server.name()
-                )
-            })??;
-        let definitions = tokio::time::timeout(CONNECT_TIMEOUT, client.list_tools())
-            .await
-            .map_err(|_| {
-                anyhow!(
-                    "timed out listing tools from MCP server '{}'",
-                    self.server.name()
-                )
-            })??;
-        *cache = Some(CachedClient {
-            client: client.clone(),
-            definitions: definitions.clone(),
-            connected_at: Instant::now(),
-        });
-        Ok((client, definitions))
+        let result = match tokio::time::timeout(CONNECT_TIMEOUT, async {
+            let client = self.server.connect(&self.db).await?;
+            let definitions = client.list_tools().await?;
+            Ok::<_, anyhow::Error>((client, definitions))
+        })
+        .await
+        {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(anyhow!(
+                "timed out connecting to MCP server '{}'",
+                GmailMcpServer::NAME
+            )),
+        };
+
+        match result {
+            Ok((client, definitions)) => {
+                let mut cache = self.cache.lock().await;
+                cache.last_failure = None;
+                cache.client = Some(CachedClient {
+                    client: client.clone(),
+                    definitions: definitions.clone(),
+                    connected_at: Instant::now(),
+                });
+                Ok((client, definitions))
+            }
+            Err(error) => {
+                let mut cache = self.cache.lock().await;
+                let has_fresh_client = cache
+                    .client
+                    .as_ref()
+                    .is_some_and(|cached| cached.connected_at.elapsed() < CLIENT_TTL);
+                if !has_fresh_client {
+                    cache.client = None;
+                    cache.last_failure = Some((Instant::now(), format!("{error:#}")));
+                }
+                Err(error)
+            }
+        }
     }
 }
 

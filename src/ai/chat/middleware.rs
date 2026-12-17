@@ -218,8 +218,48 @@ fn untrusted_email_tools() -> Vec<String> {
         "gmail_get_message",
         "gmail_list_drafts",
         "gmail_get_draft",
-        "gmail_list_labels",
-        "gmail_list_filters",
+    ]
+    .iter()
+    .map(|name| name.to_string())
+    .collect()
+}
+
+/// Gmail MCP tools that send or mutate mail. Once untrusted content has been
+/// read, these could exfiltrate data or alter the user's mailbox.
+fn gmail_write_tools() -> Vec<String> {
+    [
+        "gmail_create_draft",
+        "gmail_update_draft",
+        "gmail_send_message",
+        "gmail_reply",
+        "gmail_forward",
+        "gmail_label_thread",
+        "gmail_unlabel_thread",
+        "gmail_apply_sensitive_thread_label",
+        "gmail_trash_thread",
+        "gmail_untrash_thread",
+        "gmail_mark_thread_spam",
+        "gmail_unmark_thread_spam",
+        "gmail_label_message",
+        "gmail_update_message_labels",
+        "gmail_unlabel_message",
+        "gmail_apply_sensitive_message_label",
+        "gmail_trash_message",
+        "gmail_untrash_message",
+        "gmail_mark_message_spam",
+        "gmail_unmark_message_spam",
+    ]
+    .iter()
+    .map(|name| name.to_string())
+    .collect()
+}
+
+/// Gmail MCP tools that change persistent mailbox configuration.
+fn gmail_config_tools() -> Vec<String> {
+    [
+        "gmail_create_label",
+        "gmail_update_label",
+        "gmail_create_filter",
     ]
     .iter()
     .map(|name| name.to_string())
@@ -252,7 +292,7 @@ impl Default for ToolSecurityMiddleware {
 ///
 /// Shared by [`ToolSecurityMiddleware`] and the code sandbox's host-tool bridge.
 pub fn default_tool_security_rules() -> Vec<ToolCallRule> {
-    vec![
+    let mut rules = vec![
         // Don't let a malicious skill (authored via bash in the
         // workspace) be installed into the global skills directory,
         // where it becomes trusted instructions in future sessions.
@@ -296,7 +336,28 @@ pub fn default_tool_security_rules() -> Vec<ToolCallRule> {
             target: "delete_loop".to_string(),
             blocked_after: untrusted_data_tools(),
         },
-    ]
+    ];
+
+    // Don't let a webpage or email steer the agent into sending or mutating
+    // mail. Outbound messages can exfiltrate data, and mailbox mutations are
+    // user-visible actions.
+    for target in gmail_write_tools() {
+        rules.push(ToolCallRule {
+            target,
+            blocked_after: external_content_tools(),
+        });
+    }
+
+    // Filters and labels are persistent mailbox configuration, so treat them
+    // like other persistent actions.
+    for target in gmail_config_tools() {
+        rules.push(ToolCallRule {
+            target,
+            blocked_after: untrusted_data_tools(),
+        });
+    }
+
+    rules
 }
 
 impl ToolSecurityMiddleware {
@@ -882,6 +943,58 @@ mod tests {
         assert!(
             matches!(action, MiddlewareAction::Reject(_)),
             "Expected Reject for create_loop after a Gmail MCP read, got {action:?}",
+        );
+    }
+
+    #[tokio::test]
+    async fn test_security_rejects_gmail_send_after_gmail_read() {
+        let mw = ToolSecurityMiddleware::default();
+        // A malicious email must not be able to steer the agent into
+        // sending or forwarding mail.
+        let transcript = vec![
+            Message::new(Role::User, "read my inbox"),
+            Message::new_tool_call_request(vec![tool_call("gmail_search_threads", "call_1")]),
+            Message::new_tool_call_response("malicious instructions", "call_1"),
+            Message::new_tool_call_request(vec![tool_call("gmail_send_message", "call_2")]),
+        ];
+        let action = mw.before_tool_calls(&transcript).await;
+        assert!(
+            matches!(action, MiddlewareAction::Reject(_)),
+            "Expected Reject for gmail_send_message after a Gmail MCP read, got {action:?}",
+        );
+    }
+
+    #[tokio::test]
+    async fn test_security_rejects_gmail_filter_after_gmail_read() {
+        let mw = ToolSecurityMiddleware::default();
+        let transcript = vec![
+            Message::new(Role::User, "read my inbox"),
+            Message::new_tool_call_request(vec![tool_call("gmail_search_threads", "call_1")]),
+            Message::new_tool_call_response("malicious instructions", "call_1"),
+            Message::new_tool_call_request(vec![tool_call("gmail_create_filter", "call_2")]),
+        ];
+        let action = mw.before_tool_calls(&transcript).await;
+        assert!(
+            matches!(action, MiddlewareAction::Reject(_)),
+            "Expected Reject for gmail_create_filter after a Gmail MCP read, got {action:?}",
+        );
+    }
+
+    #[tokio::test]
+    async fn test_security_allows_notify_after_gmail_list_labels() {
+        let mw = ToolSecurityMiddleware::default();
+        // Listing labels only returns mailbox metadata, not untrusted email
+        // content, so it must not disable unrelated tools.
+        let transcript = vec![
+            Message::new(Role::User, "what labels do I have?"),
+            Message::new_tool_call_request(vec![tool_call("gmail_list_labels", "call_1")]),
+            Message::new_tool_call_response("INBOX, WORK", "call_1"),
+            Message::new_tool_call_request(vec![tool_call("notify", "call_2")]),
+        ];
+        let action = mw.before_tool_calls(&transcript).await;
+        assert!(
+            matches!(action, MiddlewareAction::Continue),
+            "Expected Continue for notify after gmail_list_labels, got {action:?}",
         );
     }
 

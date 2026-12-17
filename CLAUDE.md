@@ -198,7 +198,7 @@ latest schema.
 - `skills/` - dynamically loaded skill system
 
 ### MCP (`src/mcp/`)
-- `mod.rs` - `rmcp` client, transports (stdio and Streamable HTTP), and the
+- `mod.rs` - `rmcp` client over the Streamable HTTP transport, and the
   lazily connected `McpManager` cached in `AppState`
 - `tool.rs` - `McpTool`, which adapts an MCP tool definition to an OpenAI
   function tool (server-prefixed names, raw JSON Schema parameters)
