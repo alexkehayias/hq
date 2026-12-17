@@ -91,6 +91,11 @@
     #workspace-resizer.dragging {
       background: var(--color-teal-tint);
     }
+    /* Markdown images (e.g. rendered Mermaid diagrams) fit the message bubble. */
+    message-bubble .markdown img {
+      max-width: 100%;
+      height: auto;
+    }
   </style>
   <title>Chat</title>
   <script src="/theme-init.js"></script>

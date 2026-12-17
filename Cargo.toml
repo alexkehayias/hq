@@ -28,26 +28,33 @@ regex = "1.12.4"
 reqwest = { version = "0.13.4", default-features = false, features = ["json", "blocking", "stream", "query", "form", "rustls"] }
 rmcp = { version = "3.12.0", default-features = false, features = ["client", "transport-streamable-http-client", "transport-streamable-http-client-reqwest", "reqwest"] }
 serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.150"
+serde_json = "1.0.157"
 serde_yaml = "0.9.34"
 sqlite-vec = "0.1.3"
 tokio = { version = "1.52.3", features = ["macros", "rt-multi-thread", "process", "io-std", "io-util", "fs", "net", "signal", "sync", "time"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-web-push = { version = "0.11.0", features = ["hyper-client"] }
+# Web push signing and payload encryption. Notifications are sent with reqwest
+# so the transport uses rustls/aws-lc-rs rather than native-tls or curl.
+aes-gcm = "0.10.3"
+getrandom = { version = "0.4.3", features = ["sys_rng"] }
+hkdf = "0.12.4"
+p256 = { version = "0.14.0", features = ["ecdh"] }
+sha2 = "0.10.9"
 base64 = "0.22.1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 jiff = { version = "1.0.0", features = ["serde"] }
 urlencoding = "2.1.3"
 uuid = { version = "1.23.4", features = ["v4"] }
-tokio-rusqlite = { version = "0.8.0", features = ["bundled", "load_extension"] }
+tokio-rusqlite = { version = "0.10.0", features = ["bundled", "load_extension"] }
 htmd = "0.5.4"
 libc = "0.2"
 pulldown-cmark = { version = "0.13.4", default-features = false }
 terminal_size = "0.4.4"
 unicode-width = "0.2.2"
-wasmtime = { version = "50.0.0", features = ["winch"] }
-wasmtime-wasi = "50.0.0"
+wasmtime = { version = "50.0.4", features = ["winch"] }
+wasmtime-wasi = "50.0.4"
+mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 
 [profile.release]
 # Cross-crate LTO and single codegen unit for max optimization

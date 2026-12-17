@@ -183,6 +183,10 @@ impl Index {
 
         let cache_dir = self.embedding_cache_dir.clone();
         let embeddings = tokio::task::spawn_blocking(move || {
+            // fastembed downloads models with ureq, which falls back to ring
+            // (no post-quantum support) unless rustls has a process-wide
+            // provider. Ignore the error from a second install.
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
             let mut model = TextEmbedding::try_new(
                 InitOptions::new(EmbeddingModel::BGESmallENV15)
                     .with_show_download_progress(true)

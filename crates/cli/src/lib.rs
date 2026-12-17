@@ -6,6 +6,7 @@ use std::time::Duration;
 pub mod auth;
 pub mod bashkit;
 pub mod chat;
+pub mod db;
 pub mod develop;
 pub mod eval;
 pub mod example_data;
@@ -112,7 +113,7 @@ enum Command {
         #[arg(long, num_args = 1..)]
         tools: Vec<String>,
     },
-    /// Set up a development worktree with herdr and Claude Code
+    /// Set up a development worktree with Rex and Claude Code
     Develop {
         /// Branch/worktree name
         name: String,
@@ -185,6 +186,11 @@ enum Command {
     Session {
         #[command(subcommand)]
         command: SessionCommand,
+    },
+    /// Inspect the hq database
+    Db {
+        #[command(subcommand)]
+        command: db::DbCommand,
     },
 }
 
@@ -367,6 +373,7 @@ async fn run_dispatch(cli: Cli, storage_path: &str) -> Result<()> {
             let note_search_api_url = env::var("HQ_NOTE_SEARCH_API_URL").ok();
             chat::run(
                 &vec_db_path,
+                &index_path,
                 note_search_api_url.as_deref(),
                 &api_hostname,
                 &api_key,
@@ -406,6 +413,7 @@ async fn run_dispatch(cli: Cli, storage_path: &str) -> Result<()> {
                     model: &model,
                     decision_model: &decision_model,
                     storage_path,
+                    index_path: &index_path,
                     vapid_key_path: &vapid_key_path,
                     title: &title,
                     channels: &channel,
@@ -561,6 +569,9 @@ async fn run_dispatch(cli: Cli, storage_path: &str) -> Result<()> {
                 session::run_get(db, &id).await?;
             }
         },
+        Some(Command::Db { command }) => {
+            db::run(&vec_db_path, command)?;
+        }
         None => {}
     }
 

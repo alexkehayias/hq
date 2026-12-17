@@ -4,7 +4,7 @@
 //! directly or compose several calls in Python, whichever fits the task.
 //!
 //! Guest code reaches tools through the `hq` namespace, e.g.
-//! `tools.search_notes(query="...")`. The Python side builds a typed wrapper per
+//! `tools.search(query="...")`. The Python side builds a typed wrapper per
 //! tool from the JSON schema the host exposes (see `guest.py`), so the model
 //! writes ordinary Python instead of one tool call per step.
 //!
@@ -51,13 +51,11 @@ const BRIDGED_TOOLS: &[&str] = &[
     "load_skill",
     "notify",
     "read_skill_file",
+    "render_mermaid",
     "save_skill",
+    "search",
     "search_emails",
-    "search_meetings",
-    "search_notes",
     "search_skills",
-    "tasks_due_today",
-    "tasks_scheduled_today",
     "view_website",
     "web_search",
     "work_on_skill",
@@ -227,7 +225,7 @@ impl CodeModeTool {
                     r#type: String::from("string"),
                     description: String::from(
                         "The Python code to execute. Host tools are available on the `hq` \
-                         namespace, e.g. `tools.search_notes(query=\"...\")`. Call `tools.help()` for \
+                         namespace, e.g. `tools.search(query=\"...\")`. Call `tools.help()` for \
                          every tool and signature, or `tools.help(\"name\")` for one tool's \
                          arguments. The value of the last expression is returned. Use print() \
                          to produce stdout output.",
@@ -504,14 +502,15 @@ mod tests {
     #[tokio::test]
     async fn security_rules_apply_to_nested_calls() {
         let mut used = HashSet::new();
-        used.insert("view_website".to_string());
+        used.insert("web_search".to_string());
         let workspace = std::env::temp_dir()
             .join("workspace")
             .join(Uuid::new_v4().to_string());
-        let tool = CodeModeTool::build(workspace, vec![named_echo_tool("notify")], used).unwrap();
+        let tool =
+            CodeModeTool::build(workspace, vec![named_echo_tool("save_skill")], used).unwrap();
 
         let err = tool
-            .call(r#"{"code": "tools.notify(value=\"x\")"}"#)
+            .call(r#"{"code": "tools.save_skill(value=\"x\")"}"#)
             .await
             .unwrap_err();
 
@@ -551,6 +550,7 @@ mod tests {
             db,
             api_base_url: "http://localhost:2222".to_string(),
             storage_path: dir.path().to_string_lossy().to_string(),
+            index_path: dir.path().join("index").to_string_lossy().to_string(),
             vapid_key_path: String::new(),
             session_id: "test-session".to_string(),
             notification_url: None,
