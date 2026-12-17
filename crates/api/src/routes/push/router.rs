@@ -3,14 +3,19 @@
 use std::sync::{Arc, RwLock};
 use tokio_rusqlite::rusqlite;
 
-use axum::{Json, Router, extract::State};
+use axum::{
+    Json, Router,
+    extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
 use serde_json::Value;
 
 use super::public;
 use crate::state::AppState;
 use hq::notify::{
     PushNotificationPayload, broadcast_push_notification, find_all_notification_subscriptions,
-    mark_push_subscription_invalid,
+    mark_push_subscription_invalid, validate_endpoint,
 };
 
 type SharedState = Arc<RwLock<AppState>>;
@@ -19,17 +24,16 @@ type SharedState = Arc<RwLock<AppState>>;
 async fn push_subscription(
     State(state): State<SharedState>,
     Json(subscription): Json<public::PushSubscriptionRequest>,
-) -> Result<Json<Value>, crate::public::ApiError> {
-    let p256dh = subscription
-        .keys
-        .get("p256dh")
-        .expect("Missing p256dh key")
-        .clone();
-    let auth = subscription
-        .keys
-        .get("auth")
-        .expect("Missing auth key")
-        .clone();
+) -> Result<Response, crate::public::ApiError> {
+    let Some(p256dh) = subscription.keys.get("p256dh").cloned() else {
+        return Ok((StatusCode::BAD_REQUEST, "missing p256dh key").into_response());
+    };
+    let Some(auth) = subscription.keys.get("auth").cloned() else {
+        return Ok((StatusCode::BAD_REQUEST, "missing auth key").into_response());
+    };
+    if let Err(e) = validate_endpoint(&subscription.endpoint) {
+        return Ok((StatusCode::BAD_REQUEST, format!("invalid endpoint: {e:#}")).into_response());
+    }
 
     {
         let db = state.read().unwrap().db.clone();
@@ -43,13 +47,12 @@ async fn push_subscription(
                 p256dh,
                 auth,
             ])?;
-            conn.execute("DELETE FROM vec_items", [])?;
             Ok::<_, rusqlite::Error>(())
         })
         .await?;
     }
 
-    Ok(Json(serde_json::json!({"success": true})))
+    Ok(Json(serde_json::json!({"success": true})).into_response())
 }
 
 // Endpoint to send push notification to all subscriptions
