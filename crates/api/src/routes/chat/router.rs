@@ -274,6 +274,23 @@ async fn chat_handler(
     Json(payload): Json<ChatRequest>,
 ) -> Result<impl IntoResponse, crate::public::ApiError> {
     let session_id = payload.session_id;
+    // Approval prompts are answered through a separate request, so the
+    // registry lives in shared state rather than on the turn.
+    let approvals = state
+        .read()
+        .expect("Unable to read share state")
+        .approvals
+        .clone();
+    // A paused turn's approval prompt is only reachable through its stream,
+    // which a new turn would replace. Keep the session's prompt answerable
+    // before starting another turn.
+    if approval::has_pending_approval(&approvals, &session_id) {
+        return Ok((
+            StatusCode::CONFLICT,
+            "A tool call in this session is awaiting approval. Answer the prompt before sending another message.",
+        )
+            .into_response());
+    }
     let (tx, rx) = mpsc::unbounded_channel::<String>();
     let (disconnect_notifier, disconnect_receiver) = broadcast::channel::<()>(1);
 
@@ -712,14 +729,6 @@ async fn chat_handler(
         .streams
         .clone();
     let stream = stream::register(&streams, &session_id);
-
-    // Approval prompts are answered through a separate request, so the
-    // registry lives in shared state rather than on the turn.
-    let approvals = state
-        .read()
-        .expect("Unable to read share state")
-        .approvals
-        .clone();
 
     // Forward model chunks into the resumable stream. This task owns `finish()`
     // so the terminal event can never precede the last buffered chunk (all `tx`

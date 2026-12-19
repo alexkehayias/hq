@@ -82,7 +82,7 @@ class ApprovalPrompt extends HTMLElement {
 
     this.innerHTML = `
       <div class="mb-4 flex justify-start">
-        <div class="w-full rounded-bubble border border-amber-ink/30 bg-amber-tint p-4 text-body md:p-6">
+        <div class="w-full rounded-bubble border border-amber-ink bg-amber-tint p-4 text-body md:p-6">
           <div class="text-sm font-bold text-amber-ink">Approval required</div>
           <p class="mt-1 text-sm text-body">${reason}</p>
           <ul class="mt-3 space-y-2">${calls}</ul>
@@ -124,8 +124,11 @@ class ApprovalPrompt extends HTMLElement {
         },
       );
       if (response.status === 404) {
-        // The server restarted (or the turn ended) and dropped the prompt.
-        this.setAttribute('resolved', 'expired');
+        // The server restarted, the turn ended, or another tab answered first
+        // and the stream already settled this prompt.
+        if (!this.hasAttribute('resolved')) {
+          this.setAttribute('resolved', 'expired');
+        }
         return;
       }
       if (!response.ok) {

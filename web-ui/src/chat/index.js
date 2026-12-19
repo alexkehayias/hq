@@ -1258,15 +1258,16 @@ document.addEventListener('DOMContentLoaded', () => {
       filename: attachment.data.filename,
       content_type: attachment.data.content_type,
     }));
+    let sentAttachmentBubble = null;
     if (readyAttachments.length > 0) {
       const files = readyAttachments.map((attachment) => ({
         filename: attachment.data.filename,
         content_type: attachment.data.content_type,
         objectUrl: attachment.objectUrl,
       }));
-      const attachmentBubble = new AttachmentBubble();
-      attachmentBubble.setAttribute('files', JSON.stringify(files));
-      userBubble.after(attachmentBubble);
+      sentAttachmentBubble = new AttachmentBubble();
+      sentAttachmentBubble.setAttribute('files', JSON.stringify(files));
+      userBubble.after(sentAttachmentBubble);
 
       pendingAttachments = pendingAttachments.filter(
         (attachment) => attachment.status !== 'done',
@@ -1297,6 +1298,25 @@ document.addEventListener('DOMContentLoaded', () => {
       body: JSON.stringify(chatRequest),
     })
       .then((response) => {
+        if (!response.ok) {
+          finished = true;
+          return response.text().then((text) => {
+            // The server refused the turn (e.g. an approval prompt is still
+            // pending in this session). Undo the optimistic bubbles and put
+            // the message back in the composer.
+            userBubble.remove();
+            sentAttachmentBubble?.remove();
+            assistantBubble.setAttribute('is-loading', 'false');
+            assistantBubble.updateContent(
+              text || `Request failed (${response.status})`,
+            );
+            if (chatInput.value.trim() === '') chatInput.value = message;
+            autoResize();
+            pendingAttachments = [...pendingAttachments, ...readyAttachments];
+            renderChips();
+            updateSendButtonState();
+          });
+        }
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';

@@ -32,6 +32,29 @@ pub struct PendingApproval {
 /// In-memory map of approval id -> pending prompt.
 pub type ApprovalRegistry = Arc<Mutex<HashMap<String, PendingApproval>>>;
 
+/// Whether `session_id` has a tool-call approval awaiting an answer.
+pub fn has_pending_approval(approvals: &ApprovalRegistry, session_id: &str) -> bool {
+    approvals
+        .lock()
+        .expect("approval registry poisoned")
+        .values()
+        .any(|pending| pending.session_id == session_id)
+}
+
+/// Remove the pending approval for `approval_id` if it belongs to
+/// `session_id`.
+fn take_pending(
+    approvals: &ApprovalRegistry,
+    session_id: &str,
+    approval_id: &str,
+) -> Option<PendingApproval> {
+    let mut map = approvals.lock().expect("approval registry poisoned");
+    match map.get(approval_id) {
+        Some(pending) if pending.session_id == session_id => map.remove(approval_id),
+        _ => None,
+    }
+}
+
 /// Publishes approval prompts to a chat session's stream and waits for the
 /// answer.
 pub struct ApiApprovalHandler {
@@ -112,15 +135,7 @@ pub async fn answer_approval(
         .approvals
         .clone();
 
-    let pending = {
-        let mut map = approvals.lock().expect("approval registry poisoned");
-        match map.get(&payload.approval_id) {
-            Some(pending) if pending.session_id == session_id => map.remove(&payload.approval_id),
-            _ => None,
-        }
-    };
-
-    let Some(pending) = pending else {
+    let Some(pending) = take_pending(&approvals, &session_id, &payload.approval_id) else {
         return Ok(StatusCode::NOT_FOUND);
     };
 
@@ -160,11 +175,7 @@ mod tests {
         assert_eq!(request["reason"], "needs approval");
 
         let id = request["id"].as_str().expect("approval id").to_string();
-        let pending = approvals
-            .lock()
-            .expect("approval registry poisoned")
-            .remove(&id)
-            .expect("pending approval");
+        let pending = take_pending(&approvals, "session", &id).expect("pending approval");
         pending
             .responder
             .send(ToolApproval::Approve)
@@ -176,6 +187,32 @@ mod tests {
             serde_json::from_str(&rx.recv().await.expect("resolved event")).unwrap();
         assert_eq!(resolved["type"], "approval_resolved");
         assert_eq!(resolved["approved"], true);
+    }
+
+    #[test]
+    fn take_pending_requires_the_matching_session() {
+        let approvals = ApprovalRegistry::default();
+        let (responder, _response) = oneshot::channel();
+        approvals
+            .lock()
+            .expect("approval registry poisoned")
+            .insert(
+                "approval".to_string(),
+                PendingApproval {
+                    session_id: "session-a".to_string(),
+                    responder,
+                },
+            );
+
+        assert!(has_pending_approval(&approvals, "session-a"));
+        assert!(!has_pending_approval(&approvals, "session-b"));
+        // A different session cannot consume the prompt.
+        assert!(take_pending(&approvals, "session-b", "approval").is_none());
+        assert!(has_pending_approval(&approvals, "session-a"));
+        // The owning session consumes it once; a second answer finds nothing.
+        assert!(take_pending(&approvals, "session-a", "approval").is_some());
+        assert!(!has_pending_approval(&approvals, "session-a"));
+        assert!(take_pending(&approvals, "session-a", "approval").is_none());
     }
 
     #[tokio::test]
@@ -202,5 +239,10 @@ mod tests {
             .clear();
 
         assert_eq!(turn.await.expect("turn task"), ToolApproval::Deny);
+
+        let resolved: serde_json::Value =
+            serde_json::from_str(&rx.recv().await.expect("resolved event")).unwrap();
+        assert_eq!(resolved["type"], "approval_resolved");
+        assert_eq!(resolved["approved"], false);
     }
 }
