@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 type HmacSha256 = Hmac<Sha256>;
 
-const SNAPSHOT_PREFIX: &str = "snapshot";
+const SNAPSHOT_PREFIX: &str = "snapshots";
 
 #[derive(Clone)]
 pub struct S3Config {
@@ -198,9 +198,9 @@ mod tests {
     #[test]
     fn builds_virtual_hosted_aws_target() {
         let (url, host, canonical_uri) =
-            request_target(&config(), "snapshot/snapshot-20261220T090000Z.tar.gz");
+            request_target(&config(), "snapshots/snapshot-20261220T090000Z.tar.gz");
         assert_eq!(host, "my-bucket.s3.us-east-1.amazonaws.com");
-        assert_eq!(canonical_uri, "/snapshot/snapshot-20261220T090000Z.tar.gz");
+        assert_eq!(canonical_uri, "/snapshots/snapshot-20261220T090000Z.tar.gz");
         assert_eq!(url, format!("https://{host}{canonical_uri}"));
     }
 
@@ -214,7 +214,7 @@ mod tests {
 
         let mut server = Server::new_async().await;
         let mock = server
-            .mock("PUT", "/my-bucket/snapshot/snapshot.tar.gz")
+            .mock("PUT", "/my-bucket/snapshots/snapshot.tar.gz")
             .match_header(
                 "authorization",
                 Matcher::Regex("^AWS4-HMAC-SHA256 .*".into()),
@@ -228,12 +228,12 @@ mod tests {
             .create_async()
             .await;
 
-        let url = format!("{}/my-bucket/snapshot/snapshot.tar.gz", server.url());
+        let url = format!("{}/my-bucket/snapshots/snapshot.tar.gz", server.url());
         upload_to_url(
             &config(),
             &url,
             "127.0.0.1",
-            "/my-bucket/snapshot/snapshot.tar.gz",
+            "/my-bucket/snapshots/snapshot.tar.gz",
             &file_path,
             13,
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -249,7 +249,7 @@ mod tests {
         let auth = sign_put(
             &config(),
             "my-bucket.s3.us-east-1.amazonaws.com",
-            "/snapshot/snapshot.tar.gz",
+            "/snapshots/snapshot.tar.gz",
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "20130524",
             "20130524T000000Z",
@@ -258,7 +258,7 @@ mod tests {
             auth,
             "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20130524/us-east-1/s3/aws4_request, \
              SignedHeaders=host;x-amz-content-sha256;x-amz-date, \
-             Signature=c57444d784f80f215438345aa444c9af533aa9c69bdb33b207f7ca6d3cd0a141"
+             Signature=ca56778fcd266cf7dbc0dc26cc0688a07fc753ae82089ae88ab74ea31420843c"
         );
     }
 
@@ -269,7 +269,7 @@ mod tests {
         let auth = sign_put(
             &config,
             "my-bucket.s3.us-east-1.amazonaws.com",
-            "/snapshot/snapshot.tar.gz",
+            "/snapshots/snapshot.tar.gz",
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "20130524",
             "20130524T000000Z",
@@ -282,10 +282,10 @@ mod tests {
     }
 
     #[test]
-    fn object_key_uses_snapshot_prefix() {
+    fn object_key_uses_snapshots_prefix() {
         assert_eq!(
             config().object_key("20261220T090000Z"),
-            "snapshot/snapshot-20261220T090000Z.tar.gz"
+            "snapshots/snapshot-20261220T090000Z.tar.gz"
         );
     }
 }
