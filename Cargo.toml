@@ -51,8 +51,8 @@ libc = "0.2"
 pulldown-cmark = { version = "0.13.4", default-features = false }
 terminal_size = "0.4.4"
 unicode-width = "0.2.2"
-wasmtime = { version = "50.0.4", features = ["winch"] }
-wasmtime-wasi = "50.0.4"
+wasmtime = { version = "50.0.5", features = ["winch"] }
+wasmtime-wasi = "50.0.5"
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 
 [profile.release]
