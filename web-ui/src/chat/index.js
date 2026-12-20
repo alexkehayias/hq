@@ -1160,6 +1160,7 @@ document.addEventListener('DOMContentLoaded', () => {
           'resolved',
           parsed.approved ? 'approved' : 'denied',
         );
+        approvalPrompts.delete(parsed.id);
       }
       return true;
     }

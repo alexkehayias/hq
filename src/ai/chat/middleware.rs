@@ -170,18 +170,50 @@ impl ToolCallRule {
             .map(|reason| format!("Tool call rejected: {reason}"))
     }
 
+    /// The tools in `blocked_after` that have already been used.
+    fn triggering_tools<'a>(&'a self, used: &HashSet<String>) -> Vec<&'a str> {
+        self.blocked_after
+            .iter()
+            .map(String::as_str)
+            .filter(|name| used.contains(*name))
+            .collect()
+    }
+
     /// Why this rule blocks `target`, without the "Tool call rejected"
-    /// framing. Used as the approval prompt's explanation.
+    /// framing.
     pub fn block_reason(&self, used: &HashSet<String>, target: &str) -> Option<String> {
         if self.target != target {
             return None;
         }
-        if !self.blocked_after.iter().any(|name| used.contains(name)) {
+        let triggering = self.triggering_tools(used);
+        if triggering.is_empty() {
             return None;
         }
         Some(format!(
             "'{target}' cannot be called after '{}'.",
-            self.blocked_after.join(", "),
+            triggering.join(", "),
+        ))
+    }
+
+    /// Plain-language explanation for the approval prompt. `None` when the
+    /// rule doesn't apply.
+    pub fn approval_reason(&self, used: &HashSet<String>, target: &str) -> Option<String> {
+        if self.target != target {
+            return None;
+        }
+        let triggering = self.triggering_tools(used);
+        if triggering.is_empty() {
+            return None;
+        }
+        let triggers = triggering
+            .iter()
+            .map(|name| format!("'{name}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(format!(
+            "The assistant wants to use '{target}' after {triggers}. That combination \
+             is blocked by default to guard against untrusted instructions in earlier \
+             tool results.",
         ))
     }
 }
@@ -361,10 +393,12 @@ impl ToolCallMiddleware for ToolSecurityMiddleware {
                 continue;
             }
             // Did any of the blocked-after tools appear previously?
-            let Some(reason) = rule.block_reason(&prior_tool_names, &rule.target) else {
+            let Some(reason) = rule.approval_reason(&prior_tool_names, &rule.target) else {
                 continue;
             };
-            let rejection_msg = format!("Tool call rejected: {reason}");
+            let rejection_msg = rule
+                .rejection(&prior_tool_names, &rule.target)
+                .expect("a matching approval rule has a rejection message");
             let rejections: Vec<Message> = blocked_pending
                 .iter()
                 .map(|c| Message::new_tool_call_response(&rejection_msg, &c.id))
@@ -713,6 +747,10 @@ mod tests {
                 assert!(
                     reason.contains("view_website"),
                     "approval reason should name the blocked tool, got: {reason}",
+                );
+                assert!(
+                    reason.contains("search_emails") && !reason.contains("get_calendar_events"),
+                    "approval reason should name only the tools that triggered it, got: {reason}",
                 );
                 assert_eq!(rejections.len(), 1);
                 assert_eq!(*rejections[0].role(), Role::Tool);

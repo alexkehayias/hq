@@ -112,6 +112,23 @@ fn sse_from_stream(stream: Arc<SessionStream>, after: u64) -> Response {
         .into_response()
 }
 
+/// Push a notification to every registered device, pruning subscriptions the
+/// push service reports as gone.
+async fn broadcast_to_all_devices(
+    db: tokio_rusqlite::Connection,
+    vapid_key_path: String,
+    payload: PushNotificationPayload,
+) {
+    let subscriptions = find_all_notification_subscriptions(&db)
+        .await
+        .unwrap_or_default();
+    let failed_subscriptions =
+        broadcast_push_notification(subscriptions, vapid_key_path, payload).await;
+    for sub in failed_subscriptions {
+        let _ = mark_push_subscription_invalid(&db, &sub.endpoint).await;
+    }
+}
+
 /// Attach to a session's in-flight response stream, resuming after the
 /// `Last-Event-ID` header (or `?after=` query). Returns 204 when there is no
 /// active stream, which also tells `EventSource` to stop reconnecting.
@@ -329,6 +346,7 @@ async fn chat_handler(
         vapid_key_path,
         index_dir_path,
         storage_path_owned,
+        notification_url,
         code_mode_tool,
     ) = {
         let shared_state = state.read().expect("Unable to read share state");
@@ -404,6 +422,7 @@ async fn chat_handler(
             vapid_key_path.clone(),
             index_path.clone(),
             storage_path.clone(),
+            notification_url.clone(),
             code_mode_tool,
         )
     };
@@ -824,6 +843,26 @@ async fn chat_handler(
 
     let workspace_path = workspace_root(&storage_path_owned, &workspace_id);
 
+    let approval_stream = Arc::clone(&stream);
+    let approval_db = db.clone();
+    let approval_vapid_key_path = vapid_key_path.clone();
+    let approval_notifier = Box::new(move |reason: &str| {
+        let db = approval_db.clone();
+        let vapid_key_path = approval_vapid_key_path.clone();
+        let notification_url = notification_url.clone();
+        let body = reason.to_string();
+        tokio::spawn(async move {
+            let payload = PushNotificationPayload::new(
+                "Approval required",
+                &body,
+                Some(&notification_url),
+                None,
+                None,
+            );
+            broadcast_to_all_devices(db, vapid_key_path, payload).await;
+        });
+    });
+
     let mut chat = ChatBuilder::new(&openai_api_hostname, &openai_api_key, &openai_model)
         .database(&db, Some(&session_id), None)
         .transcript(transcript)
@@ -834,6 +873,8 @@ async fn chat_handler(
             session_id.clone(),
             tx.clone(),
             approvals,
+            approval_stream,
+            Some(approval_notifier),
         )))
         .middleware(vec![
             Box::new(InfiniteLoopDetector::new(3)),
@@ -883,19 +924,8 @@ async fn chat_handler(
                             None,
                             None,
                         );
-                        let subscriptions = find_all_notification_subscriptions(&db_for_notify)
-                            .await
-                            .unwrap();
-                        let failed_subscriptions = broadcast_push_notification(
-                            subscriptions,
-                            vapid_key_path_for_notify,
-                            payload,
-                        )
-                        .await;
-                        for sub in failed_subscriptions {
-                            let _ =
-                                mark_push_subscription_invalid(&db_for_notify, &sub.endpoint).await;
-                        }
+                        broadcast_to_all_devices(db_for_notify, vapid_key_path_for_notify, payload)
+                            .await;
                     });
                 };
             }

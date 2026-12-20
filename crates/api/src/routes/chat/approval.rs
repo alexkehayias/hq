@@ -17,11 +17,16 @@ use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use super::public::ApprovalAnswer;
+use super::stream::SessionStream;
 use crate::public::ApiError;
 use crate::state::AppState;
 use hq::ai::chat::{ToolApproval, ToolApprovalHandler, ToolApprovalRequest};
 
 type SharedState = Arc<RwLock<AppState>>;
+
+/// Called when an approval prompt is raised for a session with no attached
+/// client, so the user can be notified on another device.
+pub type ApprovalNotifier = Box<dyn Fn(&str) + Send + Sync>;
 
 /// An approval prompt waiting for the client's answer.
 pub struct PendingApproval {
@@ -61,6 +66,8 @@ pub struct ApiApprovalHandler {
     session_id: String,
     tx: mpsc::UnboundedSender<String>,
     approvals: ApprovalRegistry,
+    stream: Arc<SessionStream>,
+    notifier: Option<ApprovalNotifier>,
 }
 
 impl ApiApprovalHandler {
@@ -68,11 +75,15 @@ impl ApiApprovalHandler {
         session_id: String,
         tx: mpsc::UnboundedSender<String>,
         approvals: ApprovalRegistry,
+        stream: Arc<SessionStream>,
+        notifier: Option<ApprovalNotifier>,
     ) -> Self {
         Self {
             session_id,
             tx,
             approvals,
+            stream,
+            notifier,
         }
     }
 }
@@ -100,11 +111,19 @@ impl ToolApprovalHandler for ApiApprovalHandler {
             json!({
                 "type": "approval_request",
                 "id": id,
-                "reason": request.reason,
-                "tool_calls": request.tool_calls,
+                "reason": &request.reason,
+                "tool_calls": &request.tool_calls,
             })
             .to_string(),
         );
+
+        // Nobody is watching the session, so they won't see the prompt until
+        // they come back. Notify them on their other devices.
+        if self.stream.subscriber_count() == 0
+            && let Some(notifier) = &self.notifier
+        {
+            notifier(&request.reason);
+        }
 
         let decision = response.await.unwrap_or(ToolApproval::Deny);
 
@@ -153,12 +172,26 @@ pub async fn answer_approval(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::routes::chat::stream;
+    use std::time::Duration;
+    use tokio_stream::StreamExt;
+
+    fn test_stream() -> Arc<SessionStream> {
+        let registry = stream::ChatStreamRegistry::default();
+        stream::register(&registry, "session")
+    }
 
     #[tokio::test]
     async fn publishes_request_and_returns_the_answer() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let approvals = ApprovalRegistry::default();
-        let handler = ApiApprovalHandler::new("session".to_string(), tx, approvals.clone());
+        let handler = ApiApprovalHandler::new(
+            "session".to_string(),
+            tx,
+            approvals.clone(),
+            test_stream(),
+            None,
+        );
 
         let turn = tokio::spawn(async move {
             handler
@@ -219,7 +252,13 @@ mod tests {
     async fn dropped_responder_denies() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let approvals = ApprovalRegistry::default();
-        let handler = ApiApprovalHandler::new("session".to_string(), tx, approvals.clone());
+        let handler = ApiApprovalHandler::new(
+            "session".to_string(),
+            tx,
+            approvals.clone(),
+            test_stream(),
+            None,
+        );
 
         let turn = tokio::spawn(async move {
             handler
@@ -244,5 +283,90 @@ mod tests {
             serde_json::from_str(&rx.recv().await.expect("resolved event")).unwrap();
         assert_eq!(resolved["type"], "approval_resolved");
         assert_eq!(resolved["approved"], false);
+    }
+
+    #[tokio::test]
+    async fn notifies_when_no_client_is_connected() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let approvals = ApprovalRegistry::default();
+        let (notify_tx, mut notify_rx) = mpsc::unbounded_channel();
+        let notifier = Box::new(move |reason: &str| {
+            let _ = notify_tx.send(reason.to_string());
+        });
+        let handler = ApiApprovalHandler::new(
+            "session".to_string(),
+            tx,
+            approvals.clone(),
+            test_stream(),
+            Some(notifier),
+        );
+
+        let turn = tokio::spawn(async move {
+            handler
+                .request_approval(ToolApprovalRequest {
+                    tool_calls: Vec::new(),
+                    reason: "needs approval".to_string(),
+                })
+                .await
+        });
+
+        let request: serde_json::Value =
+            serde_json::from_str(&rx.recv().await.expect("request event")).unwrap();
+        assert_eq!(
+            notify_rx.recv().await.expect("notification"),
+            "needs approval"
+        );
+
+        let id = request["id"].as_str().expect("approval id").to_string();
+        let pending = take_pending(&approvals, "session", &id).expect("pending approval");
+        pending
+            .responder
+            .send(ToolApproval::Deny)
+            .expect("answer approval");
+        assert_eq!(turn.await.expect("turn task"), ToolApproval::Deny);
+    }
+
+    #[tokio::test]
+    async fn does_not_notify_while_a_client_is_connected() {
+        let stream = test_stream();
+        let subscriber = stream.subscribe(0);
+        tokio::pin!(subscriber);
+        let _ = tokio::time::timeout(Duration::from_millis(10), subscriber.next()).await;
+        assert_eq!(stream.subscriber_count(), 1);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let approvals = ApprovalRegistry::default();
+        let (notify_tx, mut notify_rx) = mpsc::unbounded_channel();
+        let notifier = Box::new(move |reason: &str| {
+            let _ = notify_tx.send(reason.to_string());
+        });
+        let handler = ApiApprovalHandler::new(
+            "session".to_string(),
+            tx,
+            approvals.clone(),
+            Arc::clone(&stream),
+            Some(notifier),
+        );
+
+        let turn = tokio::spawn(async move {
+            handler
+                .request_approval(ToolApprovalRequest {
+                    tool_calls: Vec::new(),
+                    reason: "needs approval".to_string(),
+                })
+                .await
+        });
+
+        let request: serde_json::Value =
+            serde_json::from_str(&rx.recv().await.expect("request event")).unwrap();
+        assert!(notify_rx.try_recv().is_err());
+
+        let id = request["id"].as_str().expect("approval id").to_string();
+        let pending = take_pending(&approvals, "session", &id).expect("pending approval");
+        pending
+            .responder
+            .send(ToolApproval::Deny)
+            .expect("answer approval");
+        assert_eq!(turn.await.expect("turn task"), ToolApproval::Deny);
     }
 }

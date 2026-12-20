@@ -66,17 +66,7 @@ class ApprovalPrompt extends HTMLElement {
       .join('');
 
     if (resolved) {
-      const label =
-        resolved === 'approved'
-          ? 'Approved'
-          : resolved === 'expired'
-            ? 'Expired'
-            : 'Denied';
-      this.innerHTML = `
-        <div class="mb-4 flex justify-start">
-          <div class="rounded-full bg-mist px-3 py-1 text-xs font-medium text-muted">${label}: ${reason}</div>
-        </div>
-      `;
+      this.remove();
       return;
     }
 
