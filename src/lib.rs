@@ -1,5 +1,6 @@
 pub mod ai;
 pub mod anthropic;
+pub mod backup;
 pub mod channels;
 pub mod core;
 pub mod eval;

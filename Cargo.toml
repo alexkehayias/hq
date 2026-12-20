@@ -40,6 +40,9 @@ getrandom = { version = "0.4.3", features = ["sys_rng"] }
 hkdf = "0.12.4"
 p256 = { version = "0.14.0", features = ["ecdh"] }
 sha2 = "0.10.9"
+hmac = "0.12.1"
+# Snapshot backups: gzip the tar archive (S3 does not compress objects).
+flate2 = "1.1.9"
 base64 = "0.22.1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 jiff = { version = "1.0.0", features = ["serde"] }

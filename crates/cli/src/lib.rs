@@ -4,6 +4,7 @@ use std::env;
 use std::time::Duration;
 
 pub mod auth;
+pub mod backup;
 pub mod bashkit;
 pub mod chat;
 pub mod db;
@@ -191,6 +192,11 @@ enum Command {
     Db {
         #[command(subcommand)]
         command: db::DbCommand,
+    },
+    /// Create snapshot backups and upload them to S3
+    Backup {
+        #[command(subcommand)]
+        command: backup::BackupCommand,
     },
 }
 
@@ -571,6 +577,30 @@ async fn run_dispatch(cli: Cli, storage_path: &str) -> Result<()> {
         },
         Some(Command::Db { command }) => {
             db::run(&vec_db_path, command)?;
+        }
+        Some(Command::Backup { command }) => {
+            let bucket = env::var("HQ_S3_BUCKET").context("Missing env var HQ_S3_BUCKET")?;
+            let access_key_id =
+                env::var("HQ_S3_ACCESS_KEY_ID").context("Missing env var HQ_S3_ACCESS_KEY_ID")?;
+            let secret_access_key = env::var("HQ_S3_SECRET_ACCESS_KEY")
+                .context("Missing env var HQ_S3_SECRET_ACCESS_KEY")?;
+            let region = env::var("HQ_S3_REGION").unwrap_or_else(|_| "us-east-1".to_string());
+            let session_token = env::var("HQ_S3_SESSION_TOKEN")
+                .ok()
+                .filter(|value| !value.trim().is_empty());
+            backup::run(
+                backup::BackupConfig {
+                    storage_path: storage_path.to_string(),
+                    vec_db_path: vec_db_path.clone(),
+                    bucket,
+                    region,
+                    access_key_id,
+                    secret_access_key,
+                    session_token,
+                },
+                command,
+            )
+            .await?;
         }
         None => {}
     }
