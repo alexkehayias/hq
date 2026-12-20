@@ -32,6 +32,7 @@ class ApprovalPrompt extends HTMLElement {
 
   #initialized = false;
   #pending = false;
+  #settled = false;
 
   connectedCallback() {
     this.render();
@@ -66,6 +67,10 @@ class ApprovalPrompt extends HTMLElement {
       .join('');
 
     if (resolved) {
+      if (!this.#settled) {
+        this.#settled = true;
+        this.dispatchEvent(new CustomEvent('approval-settled'));
+      }
       this.remove();
       return;
     }

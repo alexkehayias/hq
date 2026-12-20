@@ -1134,9 +1134,19 @@ document.addEventListener('DOMContentLoaded', () => {
   // event can settle the prompt that's already on screen.
   const approvalPrompts = new Map();
 
+  // Assistant bubbles hidden while their approval prompt is on screen.
+  const approvalBubbles = new Map();
+
+  const revealApprovalBubble = (id) => {
+    const bubble = approvalBubbles.get(id);
+    if (!bubble) return;
+    bubble.hidden = false;
+    approvalBubbles.delete(id);
+  };
+
   // Render approval events. Returns true when the payload was one, so the
   // caller skips the normal chat-delta handling.
-  const handleApprovalEvent = (parsed) => {
+  const handleApprovalEvent = (parsed, bubble) => {
     if (parsed.type === 'approval_request') {
       if (!approvalPrompts.has(parsed.id)) {
         const prompt = new ApprovalPrompt();
@@ -1147,8 +1157,15 @@ document.addEventListener('DOMContentLoaded', () => {
           'tool-calls',
           JSON.stringify(parsed.tool_calls || []),
         );
+        prompt.addEventListener('approval-settled', () =>
+          revealApprovalBubble(parsed.id),
+        );
         document.getElementById('chat-display').prepend(prompt);
         approvalPrompts.set(parsed.id, prompt);
+        if (bubble?.isLoading) {
+          bubble.hidden = true;
+          approvalBubbles.set(parsed.id, bubble);
+        }
         scrollToBottom();
       }
       return true;
@@ -1162,6 +1179,7 @@ document.addEventListener('DOMContentLoaded', () => {
         );
         approvalPrompts.delete(parsed.id);
       }
+      revealApprovalBubble(parsed.id);
       return true;
     }
     return false;
@@ -1169,7 +1187,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Apply a streamed delta to an assistant bubble, accumulating content.
   const applyDelta = (bubble, accum, parsed) => {
-    if (handleApprovalEvent(parsed)) return;
+    if (handleApprovalEvent(parsed, bubble)) return;
     const choice = parsed.choices?.[0];
     if (!choice) return;
     const content = choice.delta?.content;
