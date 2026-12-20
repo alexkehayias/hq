@@ -19,7 +19,7 @@ pub struct BackupConfig {
     pub session_token: Option<String>,
 }
 
-pub async fn run(command: BackupCommand, config: BackupConfig) -> Result<()> {
+pub async fn run(config: BackupConfig, command: BackupCommand) -> Result<()> {
     match command {
         BackupCommand::Snapshot => snapshot(config).await,
     }
@@ -45,7 +45,7 @@ async fn snapshot(config: BackupConfig) -> Result<()> {
     };
 
     println!("Creating snapshot...");
-    let result = backup::create_snapshot(&storage_path, &vec_db_path, &s3).await?;
+    let result = backup::create_snapshot(&s3, &storage_path, &vec_db_path).await?;
     println!(
         "Uploaded snapshot to s3://{}/{} ({} bytes)",
         s3.bucket, result.key, result.size_bytes

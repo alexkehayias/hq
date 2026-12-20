@@ -21,9 +21,9 @@ use sha2::{Digest, Sha256};
 /// Returns the compressed size in bytes and the lowercase hex SHA-256 digest
 /// of the archive bytes.
 pub fn write_snapshot_archive(
-    archive_path: &Path,
     storage_root: &Path,
     snapshot_db_path: &Path,
+    archive_path: &Path,
 ) -> Result<(u64, String)> {
     let file = File::create(archive_path)
         .with_context(|| format!("Failed to create archive {}", archive_path.display()))?;
@@ -33,7 +33,7 @@ pub fn write_snapshot_archive(
 
     let db_meta = fs::metadata(snapshot_db_path)
         .with_context(|| format!("Failed to stat {}", snapshot_db_path.display()))?;
-    tar.add_file(Path::new("db/vector.db"), snapshot_db_path, &db_meta)?;
+    tar.add_file(snapshot_db_path, Path::new("db/vector.db"), &db_meta)?;
 
     for dir_name in ["workspace", "skills"] {
         let dir_path = storage_root.join(dir_name);
@@ -102,14 +102,14 @@ impl<W: Write> TarWriter<W> {
         Ok(self.inner)
     }
 
-    fn add_file(&mut self, archive_path: &Path, fs_path: &Path, meta: &fs::Metadata) -> Result<()> {
+    fn add_file(&mut self, fs_path: &Path, archive_path: &Path, meta: &fs::Metadata) -> Result<()> {
         let size = meta.len();
         self.write_header(
             archive_path,
+            b'0',
             size,
             file_mode(meta),
             mtime_secs(meta),
-            b'0',
             b"",
         )?;
 
@@ -137,7 +137,7 @@ impl<W: Write> TarWriter<W> {
                 target.len()
             );
         }
-        self.write_header(archive_path, 0, 0o777, mtime, b'2', target.as_bytes())
+        self.write_header(archive_path, b'2', 0, 0o777, mtime, target.as_bytes())
     }
 
     fn add_dir_recursive(&mut self, fs_dir: &Path, archive_dir: &Path) -> Result<()> {
@@ -153,10 +153,10 @@ impl<W: Write> TarWriter<W> {
         };
         self.write_header(
             &dir_archive,
+            b'5',
             0,
             dir_mode(&meta),
             mtime_secs(&meta),
-            b'5',
             b"",
         )?;
 
@@ -174,7 +174,7 @@ impl<W: Write> TarWriter<W> {
             if file_type.is_dir() {
                 self.add_dir_recursive(&fs_path, &child_archive)?;
             } else if file_type.is_file() {
-                self.add_file(&child_archive, &fs_path, &meta)?;
+                self.add_file(&fs_path, &child_archive, &meta)?;
             } else if file_type.is_symlink() {
                 let target = fs::read_link(&fs_path)
                     .with_context(|| format!("Failed to read symlink {}", fs_path.display()))?;
@@ -189,10 +189,10 @@ impl<W: Write> TarWriter<W> {
     fn write_header(
         &mut self,
         archive_path: &Path,
+        typeflag: u8,
         size: u64,
         mode: u32,
         mtime: u64,
-        typeflag: u8,
         linkname: &[u8],
     ) -> Result<()> {
         let path = archive_path
@@ -377,7 +377,7 @@ mod tests {
         fs::write(storage.join("skills/my-skill/SKILL.md"), b"skill docs").unwrap();
 
         let archive_path = storage.join("snapshot.tar.gz");
-        let (size, digest) = write_snapshot_archive(&archive_path, storage, &snapshot_db).unwrap();
+        let (size, digest) = write_snapshot_archive(storage, &snapshot_db, &archive_path).unwrap();
 
         let archive_bytes = fs::read(&archive_path).unwrap();
         assert_eq!(size, archive_bytes.len() as u64);

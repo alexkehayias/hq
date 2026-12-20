@@ -30,18 +30,18 @@ impl S3Config {
 
 pub async fn upload_file(
     config: &S3Config,
-    key: &str,
     file_path: &Path,
+    key: &str,
     size_bytes: u64,
     payload_sha256: &str,
 ) -> Result<()> {
     let (url, host, canonical_uri) = request_target(config, key);
     upload_to_url(
         config,
+        file_path,
         &url,
         &host,
         &canonical_uri,
-        file_path,
         size_bytes,
         payload_sha256,
     )
@@ -50,10 +50,10 @@ pub async fn upload_file(
 
 async fn upload_to_url(
     config: &S3Config,
+    file_path: &Path,
     url: &str,
     host: &str,
     canonical_uri: &str,
-    file_path: &Path,
     size_bytes: u64,
     payload_sha256: &str,
 ) -> Result<()> {
@@ -64,9 +64,9 @@ async fn upload_to_url(
         config,
         host,
         canonical_uri,
-        payload_sha256,
         &date,
         &amz_date,
+        payload_sha256,
     );
 
     let file = tokio::fs::File::open(file_path)
@@ -120,9 +120,9 @@ fn sign_put(
     config: &S3Config,
     host: &str,
     canonical_uri: &str,
-    payload_sha256: &str,
     date: &str,
     amz_date: &str,
+    payload_sha256: &str,
 ) -> String {
     let mut headers = vec![
         ("host".to_string(), host.to_string()),
@@ -231,10 +231,10 @@ mod tests {
         let url = format!("{}/my-bucket/snapshots/snapshot.tar.gz", server.url());
         upload_to_url(
             &config(),
+            &file_path,
             &url,
             "127.0.0.1",
             "/my-bucket/snapshots/snapshot.tar.gz",
-            &file_path,
             13,
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         )
@@ -250,9 +250,9 @@ mod tests {
             &config(),
             "my-bucket.s3.us-east-1.amazonaws.com",
             "/snapshots/snapshot.tar.gz",
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "20130524",
             "20130524T000000Z",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         );
         assert_eq!(
             auth,
@@ -270,9 +270,9 @@ mod tests {
             &config,
             "my-bucket.s3.us-east-1.amazonaws.com",
             "/snapshots/snapshot.tar.gz",
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "20130524",
             "20130524T000000Z",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         );
         assert!(
             auth.contains(

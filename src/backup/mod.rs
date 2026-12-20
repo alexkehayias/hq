@@ -20,9 +20,9 @@ pub struct SnapshotResult {
 /// The database is copied with SQLite's `VACUUM INTO` so the snapshot is
 /// consistent even while the server is running.
 pub async fn create_snapshot(
+    s3: &S3Config,
     storage_path: &str,
     vec_db_path: &str,
-    s3: &S3Config,
 ) -> Result<SnapshotResult> {
     let db_path = crate::core::db::db_file_path(vec_db_path);
     if !Path::new(&db_path).exists() {
@@ -46,12 +46,12 @@ pub async fn create_snapshot(
     let archive_for_build = archive_path.clone();
     let snapshot_db_for_build = snapshot_db_path.clone();
     let (size_bytes, payload_sha256) = tokio::task::spawn_blocking(move || {
-        archive::write_snapshot_archive(&archive_for_build, &storage_root, &snapshot_db_for_build)
+        archive::write_snapshot_archive(&storage_root, &snapshot_db_for_build, &archive_for_build)
     })
     .await
     .context("Archive task panicked")??;
 
-    s3::upload_file(s3, &key, &archive_path, size_bytes, &payload_sha256).await?;
+    s3::upload_file(s3, &archive_path, &key, size_bytes, &payload_sha256).await?;
 
     Ok(SnapshotResult { key, size_bytes })
 }
@@ -148,9 +148,9 @@ mod tests {
         };
 
         let result = create_snapshot(
+            &config,
             dir.path().to_str().unwrap(),
             db_dir.to_str().unwrap(),
-            &config,
         )
         .await;
         let err = result.err().expect("missing database should fail");

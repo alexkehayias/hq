@@ -589,7 +589,6 @@ async fn run_dispatch(cli: Cli, storage_path: &str) -> Result<()> {
                 .ok()
                 .filter(|value| !value.trim().is_empty());
             backup::run(
-                command,
                 backup::BackupConfig {
                     storage_path: storage_path.to_string(),
                     vec_db_path: vec_db_path.clone(),
@@ -599,6 +598,7 @@ async fn run_dispatch(cli: Cli, storage_path: &str) -> Result<()> {
                     secret_access_key,
                     session_token,
                 },
+                command,
             )
             .await?;
         }
