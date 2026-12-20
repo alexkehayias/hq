@@ -259,7 +259,7 @@ Periodic jobs spawned on server start using Tokio tasks:
 - Custom search API for web search
 
 ### CLI (`crates/cli/src/`)
-Subcommands via clap: `init`, `migrate`, `serve`, `index`, `rebuild`, `query`, `chat`, `auth`, `job`
+Subcommands via clap: `init`, `migrate`, `serve`, `index`, `rebuild`, `query`, `chat`, `auth`, `job`, `backup`
 
 ## Environment Variables
 
@@ -273,6 +273,10 @@ Subcommands via clap: `init`, `migrate`, `serve`, `index`, `rebuild`, `query`, `
 | `HQ_NOTES_REPO_URL` | Git repo URL for notes |
 | `HQ_GMAIL_CLIENT_ID/SECRET` | Gmail OAuth credentials |
 | `HQ_VAPID_KEY_PATH` | Web push notification keys |
+| `HQ_S3_BUCKET` | S3 bucket for snapshot backups (`hq backup snapshot`) |
+| `HQ_S3_ACCESS_KEY_ID` / `HQ_S3_SECRET_ACCESS_KEY` | S3 credentials |
+| `HQ_S3_REGION` | S3 region (default: `us-east-1`) |
+| `HQ_S3_SESSION_TOKEN` | Optional temporary S3 credential token |
 
 ## Worktree Development
 
