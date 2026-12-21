@@ -2,7 +2,11 @@ use sqlite_vec::sqlite3_vec_init;
 use std::os::raw::c_char;
 use std::sync::Once;
 use std::time::Duration;
-use tokio_rusqlite::{Connection, ffi::sqlite3_auto_extension, rusqlite};
+use tokio_rusqlite::{
+    Connection,
+    ffi::sqlite3_auto_extension,
+    rusqlite::{self, TransactionBehavior},
+};
 
 pub mod migrations;
 
@@ -45,21 +49,44 @@ fn register_sqlite_vec() {
     });
 }
 
+/// Apply the pragmas and defaults every connection to the hq database needs.
+///
+/// WAL lets readers proceed while another connection writes, so a long read
+/// (search, metrics aggregation) never blocks a write and vice versa. It also
+/// avoids fsyncing the main database file on every commit; `synchronous=NORMAL`
+/// keeps the database consistent and only risks losing the last few committed
+/// transactions on a power failure. `journal_mode` is stored in the database
+/// file, so setting it is a no-op once the file is already in WAL mode.
+///
+/// Write transactions start with `BEGIN IMMEDIATE`. A deferred transaction
+/// that reads and then writes can fail immediately with `SQLITE_BUSY` (the busy
+/// timeout is not consulted) when another connection commits in between, which
+/// is a common source of spurious "database is locked" errors.
+fn configure_connection(conn: &mut rusqlite::Connection) -> rusqlite::Result<()> {
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=NORMAL;",
+    )?;
+    conn.set_transaction_behavior(TransactionBehavior::Immediate);
+    Ok(())
+}
+
 /// Open the hq database synchronously, with sqlite-vec loaded.
 ///
 /// This gives callers the same file access and extensions as [`async_db`],
 /// for code that needs a blocking connection (e.g. an interactive shell).
 pub fn open_db(path_to_db_dir: &str) -> anyhow::Result<rusqlite::Connection> {
     register_sqlite_vec();
-    let db = rusqlite::Connection::open(db_file_path(path_to_db_dir))?;
-    db.busy_timeout(BUSY_TIMEOUT)?;
+    let mut db = rusqlite::Connection::open(db_file_path(path_to_db_dir))?;
+    configure_connection(&mut db)?;
     Ok(db)
 }
 
 pub async fn async_db(path_to_db_dir: &str) -> anyhow::Result<Connection, anyhow::Error> {
     register_sqlite_vec();
     let db = Connection::open(db_file_path(path_to_db_dir)).await?;
-    db.call(|conn| conn.busy_timeout(BUSY_TIMEOUT)).await?;
+    db.call(configure_connection).await?;
 
     Ok(db)
 }
@@ -179,5 +206,60 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// Connections are configured for concurrent access: WAL journal mode and
+    /// NORMAL synchronous.
+    #[tokio::test]
+    async fn async_db_enables_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = async_db(dir.path().to_str().unwrap()).await.unwrap();
+
+        let (journal_mode, synchronous): (String, i64) = db
+            .call(|conn| {
+                let journal_mode: String =
+                    conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+                let synchronous: i64 =
+                    conn.query_row("PRAGMA synchronous", [], |row| row.get(0))?;
+                Ok::<_, rusqlite::Error>((journal_mode, synchronous))
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(journal_mode.to_lowercase(), "wal");
+        assert_eq!(synchronous, 1, "synchronous should be NORMAL");
+    }
+
+    /// A read transaction on one connection must not block a write on another.
+    #[test]
+    fn wal_reader_does_not_block_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let setup = open_db(path).unwrap();
+        initialize_db(&setup).unwrap();
+        drop(setup);
+
+        let reader = open_db(path).unwrap();
+        let writer = open_db(path).unwrap();
+
+        reader.execute_batch("BEGIN DEFERRED").unwrap();
+        let _: i64 = reader
+            .query_row("SELECT COUNT(*) FROM metric_event", [], |row| row.get(0))
+            .unwrap();
+
+        writer
+            .execute(
+                "INSERT INTO metric_event (input, output, cache_read, cache_write) \
+                 VALUES (1, 2, 3, 4)",
+                [],
+            )
+            .unwrap();
+
+        reader.execute_batch("COMMIT").unwrap();
+
+        let count: i64 = reader
+            .query_row("SELECT COUNT(*) FROM metric_event", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
     }
 }

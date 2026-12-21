@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::env;
 use std::time::Duration;
+use tokio_rusqlite::Connection;
 
 pub mod auth;
 pub mod backup;
@@ -284,7 +285,7 @@ pub struct Cli {
 pub async fn run() -> Result<()> {
     let cli = Cli::parse();
     let storage_path = env::var("HQ_STORAGE_PATH").unwrap_or("./".to_string());
-    run_dispatch(cli, &storage_path).await
+    run_dispatch(None, &storage_path, cli).await
 }
 
 /// Run the CLI with explicit arguments (for programmatic use, e.g. bashkit).
@@ -295,19 +296,26 @@ pub async fn run() -> Result<()> {
 /// it should use [`run_with_args_in`].
 pub async fn run_with_args(args: Vec<String>) -> Result<()> {
     let storage_path = env::var("HQ_STORAGE_PATH").unwrap_or("./".to_string());
-    run_with_args_in(args, &storage_path).await
+    run_with_args_in(None, &storage_path, args).await
 }
 
 /// Run the CLI with explicit arguments and an explicit storage root.
 ///
 /// The first element should be the program name (e.g. "hq"), followed by
 /// subcommand and flags — matching what would be passed on the command line.
-pub async fn run_with_args_in(args: Vec<String>, storage_path: &str) -> Result<()> {
+/// When `db` is `Some`, commands that use the database reuse that connection
+/// instead of opening their own (the in-process `hq` sandbox builtin passes
+/// the server's connection so it does not contend with it).
+pub async fn run_with_args_in(
+    db: Option<Connection>,
+    storage_path: &str,
+    args: Vec<String>,
+) -> Result<()> {
     let cli = Cli::try_parse_from(args)?;
-    run_dispatch(cli, storage_path).await
+    run_dispatch(db, storage_path, cli).await
 }
 
-async fn run_dispatch(cli: Cli, storage_path: &str) -> Result<()> {
+async fn run_dispatch(db: Option<Connection>, storage_path: &str, cli: Cli) -> Result<()> {
     // Make `hq` available inside agent bash sandboxes for every entry point
     // (including `serve`, which runs the API in this same process).
     bashkit::register_hq_builtin();
@@ -456,7 +464,7 @@ async fn run_dispatch(cli: Cli, storage_path: &str) -> Result<()> {
             let model = model
                 .unwrap_or_else(|| env::var("HQ_LOCAL_LLM_MODEL").expect("Missing model name"));
 
-            eval::run(vec_db_path, api_hostname, api_key, model, file, dry_run).await?;
+            eval::run(db, vec_db_path, api_hostname, api_key, model, file, dry_run).await?;
         }
         Some(Command::Python { command, script }) => {
             python::run(command, script).await?;
@@ -482,11 +490,17 @@ async fn run_dispatch(cli: Cli, storage_path: &str) -> Result<()> {
             example_data::run(&notes_path, &index_path, &vec_db_path).await?;
         }
         Some(Command::Projects { command }) => {
-            let db = hq::core::db::async_db(&vec_db_path).await?;
+            let db = match db {
+                Some(db) => db,
+                None => async_db(&vec_db_path).await?,
+            };
             projects::run(command, &db).await?;
         }
         Some(Command::Tasks { command }) => {
-            let task_db = hq::core::db::async_db(&vec_db_path).await?;
+            let task_db = match db {
+                Some(db) => db,
+                None => async_db(&vec_db_path).await?,
+            };
             match command {
                 TasksCommand::Create {
                     title,

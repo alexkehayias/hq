@@ -8,6 +8,7 @@ use tantivy::schema::*;
 use tantivy::{Index as TantivyIndex, IndexWriter, Term, doc};
 use text_splitter::{ChunkConfig, TextSplitter};
 use tiktoken_rs::{CoreBPE, cl100k_base};
+use tokio_rusqlite::rusqlite::TransactionBehavior;
 use tokio_rusqlite::{Connection, rusqlite};
 use zerocopy::IntoBytes;
 
@@ -145,15 +146,18 @@ impl Index {
         let new_documents = self
             .db
             .call(move |conn| {
+                // One transaction for the whole batch: a reindex of many files
+                // otherwise commits (and fsyncs) once per document.
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let mut new_documents = Vec::new();
                 for doc in &docs {
                     let is_new = match doc.document_type {
                         DocumentType::Chat => continue,
                         DocumentType::Note | DocumentType::Heading => {
-                            upsert_note_or_heading(conn, doc)?
+                            upsert_note_or_heading(&tx, doc)?
                         }
-                        DocumentType::Meeting => upsert_meeting(conn, doc)?,
-                        DocumentType::Task => upsert_task(conn, doc)?,
+                        DocumentType::Meeting => upsert_meeting(&tx, doc)?,
+                        DocumentType::Task => upsert_task(&tx, doc)?,
                     };
                     if is_new {
                         new_documents.push(NewDocument {
@@ -164,6 +168,7 @@ impl Index {
                         });
                     }
                 }
+                tx.commit()?;
                 Ok::<_, rusqlite::Error>(new_documents)
             })
             .await?;
@@ -209,9 +214,11 @@ impl Index {
 
         self.db
             .call(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 for (id, vectors) in embeddings {
-                    store_embeddings(conn, &id, vectors)?;
+                    store_embeddings(&tx, &id, vectors)?;
                 }
+                tx.commit()?;
                 Ok::<_, rusqlite::Error>(())
             })
             .await?;
@@ -279,12 +286,13 @@ impl Index {
         let ids = ids.to_vec();
         self.db
             .call(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 for id in &ids {
-                    conn.execute("DELETE FROM vec_items WHERE note_meta_id = ?", [id])
+                    tx.execute("DELETE FROM vec_items WHERE note_meta_id = ?", [id])
                         .ok();
-                    conn.execute("DELETE FROM note_meta WHERE id = ?", [id])
-                        .ok();
+                    tx.execute("DELETE FROM note_meta WHERE id = ?", [id]).ok();
                 }
+                tx.commit()?;
                 Ok::<_, rusqlite::Error>(())
             })
             .await?;
@@ -321,7 +329,7 @@ fn generate_embeddings(
 }
 
 fn store_embeddings(
-    db: &mut rusqlite::Connection,
+    db: &rusqlite::Connection,
     document_id: &str,
     embeddings: Vec<Vec<f32>>,
 ) -> rusqlite::Result<()> {
@@ -388,7 +396,7 @@ fn write_full_text_document(
 /// only difference between them is the `type` value, which is taken from the
 /// document itself.
 fn upsert_note_or_heading(
-    conn: &mut rusqlite::Connection,
+    conn: &rusqlite::Connection,
     doc: &IndexDocument,
 ) -> rusqlite::Result<bool> {
     let mut stmt = conn.prepare(
@@ -413,7 +421,7 @@ fn upsert_note_or_heading(
     )
 }
 
-fn upsert_meeting(conn: &mut rusqlite::Connection, doc: &IndexDocument) -> rusqlite::Result<bool> {
+fn upsert_meeting(conn: &rusqlite::Connection, doc: &IndexDocument) -> rusqlite::Result<bool> {
     let mut stmt = conn.prepare(
         "INSERT INTO note_meta(id, type, category, file_name, title, tags, body, date) VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
          ON CONFLICT(id) DO UPDATE SET type = excluded.type, category = excluded.category, \
@@ -438,7 +446,7 @@ fn upsert_meeting(conn: &mut rusqlite::Connection, doc: &IndexDocument) -> rusql
     )
 }
 
-fn upsert_task(conn: &mut rusqlite::Connection, doc: &IndexDocument) -> rusqlite::Result<bool> {
+fn upsert_task(conn: &rusqlite::Connection, doc: &IndexDocument) -> rusqlite::Result<bool> {
     let mut stmt = conn.prepare(
         "INSERT INTO note_meta(id, type, category, file_name, title, tags, body, status, scheduled, deadline, closed) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \

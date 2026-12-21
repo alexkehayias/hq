@@ -368,7 +368,7 @@ async fn chat_handler(
             WebsiteViewTool::new(),
             DateTimeTool::new(),
             DecisionTool::new(openai_api_hostname, openai_api_key, openai_decision_model),
-            BashTool::new(storage_path, &workspace_id),
+            BashTool::new(db.clone(), storage_path, &workspace_id),
             PythonTool::new(storage_path, &workspace_id),
             NotifyTool::new(db.clone(), vapid_key_path, Some(&notification_url)),
             SubagentTool::new(openai_api_hostname, openai_api_key, openai_model),
@@ -603,27 +603,27 @@ async fn chat_handler(
         (SessionMode::Chat, SlashCommand::Bash { command }) => {
             // Run a command in the bashkit sandbox and return the output
             let workspace_path = workspace_root(&storage_path_owned, &workspace_id);
-            let response = match run_in_sandbox(&storage_path_owned, &workspace_path, command).await
-            {
-                Ok(output) => {
-                    let mut parts = Vec::new();
-                    parts.push("```".to_string());
-                    parts.push(format!("$ {}\n", command));
-                    if !output.stdout.is_empty() {
-                        parts.push(output.stdout);
+            let response =
+                match run_in_sandbox(&db, &storage_path_owned, &workspace_path, command).await {
+                    Ok(output) => {
+                        let mut parts = Vec::new();
+                        parts.push("```".to_string());
+                        parts.push(format!("$ {}\n", command));
+                        if !output.stdout.is_empty() {
+                            parts.push(output.stdout);
+                        }
+                        if !output.stderr.is_empty() {
+                            parts.push(format!("stderr:\n{}", output.stderr));
+                        }
+                        parts.push(format!("---\nExit code: {}", output.exit_code));
+                        if output.truncated {
+                            parts.push("*Output was truncated due to size limits.*".to_string());
+                        }
+                        parts.push("```".to_string());
+                        parts.join("\n")
                     }
-                    if !output.stderr.is_empty() {
-                        parts.push(format!("stderr:\n{}", output.stderr));
-                    }
-                    parts.push(format!("---\nExit code: {}", output.exit_code));
-                    if output.truncated {
-                        parts.push("*Output was truncated due to size limits.*".to_string());
-                    }
-                    parts.push("```".to_string());
-                    parts.join("\n")
-                }
-                Err(e) => format!("```\nError running command: {}\n```", e),
-            };
+                    Err(e) => format!("```\nError running command: {}\n```", e),
+                };
             let _ = tx.send(
                 json!({
                     "choices": [{

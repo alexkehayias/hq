@@ -14,7 +14,7 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tokio_rusqlite::rusqlite;
 
-async fn init_storage(storage: &Path) {
+async fn init_storage(storage: &Path) -> tokio_rusqlite::Connection {
     let notes = storage.join("notes");
     let projects = notes.join("projects");
     let index = storage.join("index");
@@ -30,6 +30,7 @@ async fn init_storage(storage: &Path) {
     })
     .await
     .unwrap();
+    conn
 }
 
 /// Isolate the file/DB/index layer: invoke the CLI in-process exactly as the
@@ -39,7 +40,7 @@ async fn init_storage(storage: &Path) {
 async fn concurrent_hq_tasks_create_via_cli() {
     let dir = TempDir::new().unwrap();
     let storage = dir.path().to_path_buf();
-    init_storage(&storage).await;
+    let _db = init_storage(&storage).await;
     let storage_path = storage.to_string_lossy().to_string();
 
     let count = 8;
@@ -54,7 +55,7 @@ async fn concurrent_hq_tasks_create_via_cli() {
             ];
             tokio::time::timeout(
                 Duration::from_secs(20),
-                hq_cli::run_with_args_in(args, &storage_path),
+                hq_cli::run_with_args_in(None, &storage_path, args),
             )
             .await
         }
@@ -95,7 +96,7 @@ async fn concurrent_hq_tasks_create_via_cli() {
 async fn concurrent_hq_tasks_create_new_project_via_cli() {
     let dir = TempDir::new().unwrap();
     let storage = dir.path().to_path_buf();
-    init_storage(&storage).await;
+    let _db = init_storage(&storage).await;
     let storage_path = storage.to_string_lossy().to_string();
 
     let count = 8;
@@ -112,7 +113,7 @@ async fn concurrent_hq_tasks_create_new_project_via_cli() {
             ];
             tokio::time::timeout(
                 Duration::from_secs(20),
-                hq_cli::run_with_args_in(args, &storage_path),
+                hq_cli::run_with_args_in(None, &storage_path, args),
             )
             .await
         }
@@ -161,7 +162,7 @@ async fn concurrent_hq_tasks_create_new_project_via_cli() {
 async fn concurrent_hq_tasks_create_via_bash() {
     let dir = TempDir::new().unwrap();
     let storage = dir.path().to_path_buf();
-    init_storage(&storage).await;
+    let db = init_storage(&storage).await;
     let storage_path = storage.to_string_lossy().to_string();
 
     // `run_in_sandbox` only exposes the `hq` command once the CLI has
@@ -186,11 +187,12 @@ async fn concurrent_hq_tasks_create_via_bash() {
     let futures = (0..count).map(|i| {
         let storage_path = storage_path.clone();
         let workspace = workspace.clone();
+        let db = db.clone();
         async move {
             let command = format!("hq tasks create 'Task {i}'");
             tokio::time::timeout(
                 Duration::from_secs(20),
-                run_in_sandbox(&storage_path, &workspace, &command),
+                run_in_sandbox(&db, &storage_path, &workspace, &command),
             )
             .await
         }

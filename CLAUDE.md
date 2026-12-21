@@ -152,6 +152,27 @@ docker run -p 2222:2222 -d hq:latest
 - Vector search via `sqlite-vec` (384-dimensional embeddings from Fastembed)
 - Tables: `note_meta`, `vec_items`, `auth`, `push_subscription`, `chat_message`
 
+#### Connections and Concurrency
+
+**The server process has exactly one database connection for its lifetime.**
+`api::serve` opens it once via `async_db` and every component (handlers, loops,
+channels, jobs, tools, and the in-process `hq` bash builtin) reuses clones of
+that `Connection` handle. Do not call `async_db` or `open_db` from server code
+— thread an existing `Connection` (or `ToolConfig.db`) through instead.
+`tokio_rusqlite::Connection` is a cheap clone of a handle to a single worker
+thread; opening another connection adds a competing writer and a second
+serialization queue.
+
+- Standalone CLI processes (`hq tasks`, `hq loop`, `hq migrate`, `hq backup`,
+  `hq db`) still open their own connection via `async_db`/`open_db`.
+- The `hq` bash builtin runs the CLI in-process (`crates/cli/src/bashkit.rs`)
+  and passes the shared connection through `HqBuiltinFactory` and
+  `run_with_args_in(Some(db), ...)` so it does not open a new one.
+- `configure_connection` applies `journal_mode=WAL`, `synchronous=NORMAL`,
+  `busy_timeout`, and `BEGIN IMMEDIATE` to every connection. Write transactions
+  should use `IMMEDIATE` (the connection default) so deferred read-then-write
+  upgrades cannot fail with `SQLITE_BUSY`.
+
 #### Database Migrations (`src/core/db/migrations/`)
 
 Schema changes are Rust modules with `up` and optional `down` functions. The
