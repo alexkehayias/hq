@@ -181,7 +181,7 @@ mod tests {
         let storage = temp_dir.to_string_lossy().into_owned();
         let workspace = temp_dir.join("workspace").join(Uuid::new_v4().to_string());
         let db = Connection::open_in_memory().await.unwrap();
-        run_in_sandbox(&storage, &workspace, command, &db)
+        run_in_sandbox(&db, &storage, &workspace, command)
             .await
             .unwrap()
     }

@@ -368,7 +368,7 @@ async fn chat_handler(
             WebsiteViewTool::new(),
             DateTimeTool::new(),
             DecisionTool::new(openai_api_hostname, openai_api_key, openai_decision_model),
-            BashTool::new(storage_path, &workspace_id, db.clone()),
+            BashTool::new(db.clone(), storage_path, &workspace_id),
             PythonTool::new(storage_path, &workspace_id),
             NotifyTool::new(db.clone(), vapid_key_path, Some(&notification_url)),
             SubagentTool::new(openai_api_hostname, openai_api_key, openai_model),
@@ -604,7 +604,7 @@ async fn chat_handler(
             // Run a command in the bashkit sandbox and return the output
             let workspace_path = workspace_root(&storage_path_owned, &workspace_id);
             let response =
-                match run_in_sandbox(&storage_path_owned, &workspace_path, command, &db).await {
+                match run_in_sandbox(&db, &storage_path_owned, &workspace_path, command).await {
                     Ok(output) => {
                         let mut parts = Vec::new();
                         parts.push("```".to_string());

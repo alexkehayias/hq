@@ -285,7 +285,7 @@ pub struct Cli {
 pub async fn run() -> Result<()> {
     let cli = Cli::parse();
     let storage_path = env::var("HQ_STORAGE_PATH").unwrap_or("./".to_string());
-    run_dispatch(cli, &storage_path, None).await
+    run_dispatch(None, &storage_path, cli).await
 }
 
 /// Run the CLI with explicit arguments (for programmatic use, e.g. bashkit).
@@ -296,7 +296,7 @@ pub async fn run() -> Result<()> {
 /// it should use [`run_with_args_in`].
 pub async fn run_with_args(args: Vec<String>) -> Result<()> {
     let storage_path = env::var("HQ_STORAGE_PATH").unwrap_or("./".to_string());
-    run_with_args_in(args, &storage_path, None).await
+    run_with_args_in(None, &storage_path, args).await
 }
 
 /// Run the CLI with explicit arguments and an explicit storage root.
@@ -307,15 +307,15 @@ pub async fn run_with_args(args: Vec<String>) -> Result<()> {
 /// instead of opening their own (the in-process `hq` sandbox builtin passes
 /// the server's connection so it does not contend with it).
 pub async fn run_with_args_in(
-    args: Vec<String>,
-    storage_path: &str,
     db: Option<Connection>,
+    storage_path: &str,
+    args: Vec<String>,
 ) -> Result<()> {
     let cli = Cli::try_parse_from(args)?;
-    run_dispatch(cli, storage_path, db).await
+    run_dispatch(db, storage_path, cli).await
 }
 
-async fn run_dispatch(cli: Cli, storage_path: &str, db: Option<Connection>) -> Result<()> {
+async fn run_dispatch(db: Option<Connection>, storage_path: &str, cli: Cli) -> Result<()> {
     // Make `hq` available inside agent bash sandboxes for every entry point
     // (including `serve`, which runs the API in this same process).
     bashkit::register_hq_builtin();

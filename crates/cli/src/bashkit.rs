@@ -12,8 +12,8 @@ use tokio_rusqlite::Connection;
 /// factory before dispatch. Every bash sandbox created afterwards can then run
 /// `hq` as a command.
 pub fn register_hq_builtin() {
-    hq::ai::tools::set_hq_builtin_factory(Arc::new(|storage_path, db| {
-        Box::new(HqBuiltin::new(storage_path, db))
+    hq::ai::tools::set_hq_builtin_factory(Arc::new(|db, storage_path| {
+        Box::new(HqBuiltin::new(db, storage_path))
     }));
 }
 
@@ -33,7 +33,7 @@ pub struct HqBuiltin {
 }
 
 impl HqBuiltin {
-    pub fn new(storage_path: impl Into<String>, db: Connection) -> Self {
+    pub fn new(db: Connection, storage_path: impl Into<String>) -> Self {
         Self {
             storage_path: storage_path.into(),
             db,
@@ -94,7 +94,7 @@ impl Builtin for HqBuiltin {
         let storage_path = self.storage_path.clone();
         let db = self.db.clone();
         match capture_async(move || async move {
-            cli::run_with_args_in(args, &storage_path, Some(db)).await
+            cli::run_with_args_in(Some(db), &storage_path, args).await
         })
         .await
         {
@@ -267,7 +267,7 @@ mod tests {
     async fn bash_with_hq() -> Bash {
         let db = Connection::open_in_memory().await.unwrap();
         Bash::builder()
-            .builtin("hq", Box::new(HqBuiltin::new(".", db)))
+            .builtin("hq", Box::new(HqBuiltin::new(db, ".")))
             .build()
     }
 

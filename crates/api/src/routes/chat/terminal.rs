@@ -91,17 +91,17 @@ impl TerminalRegistry {
 /// Look up a workspace's shell, creating it on first use. Concurrent first
 /// requests may build two shells; the loser is dropped.
 async fn get_or_create_shell(
+    db: &Connection,
     registry: &TerminalRegistry,
     storage_path: &str,
     workspace_path: &Path,
     workspace_id: &str,
-    db: &Connection,
 ) -> Result<Arc<AsyncMutex<Bash>>, ApiError> {
     if let Some(shell) = registry.get(workspace_id) {
         return Ok(shell);
     }
 
-    let bash = new_sandbox(storage_path, workspace_path, "/", db).await?;
+    let bash = new_sandbox(db, storage_path, workspace_path, "/").await?;
     Ok(registry.insert(workspace_id, Arc::new(AsyncMutex::new(bash))))
 }
 
@@ -175,11 +175,11 @@ pub async fn terminal_handler(
     }
 
     let shell = get_or_create_shell(
+        &db,
         &registry,
         &storage_path,
         &workspace_path,
         &workspace_id,
-        &db,
     )
     .await?;
 

@@ -55,7 +55,7 @@ async fn concurrent_hq_tasks_create_via_cli() {
             ];
             tokio::time::timeout(
                 Duration::from_secs(20),
-                hq_cli::run_with_args_in(args, &storage_path, None),
+                hq_cli::run_with_args_in(None, &storage_path, args),
             )
             .await
         }
@@ -113,7 +113,7 @@ async fn concurrent_hq_tasks_create_new_project_via_cli() {
             ];
             tokio::time::timeout(
                 Duration::from_secs(20),
-                hq_cli::run_with_args_in(args, &storage_path, None),
+                hq_cli::run_with_args_in(None, &storage_path, args),
             )
             .await
         }
@@ -192,7 +192,7 @@ async fn concurrent_hq_tasks_create_via_bash() {
             let command = format!("hq tasks create 'Task {i}'");
             tokio::time::timeout(
                 Duration::from_secs(20),
-                run_in_sandbox(&storage_path, &workspace, &command, &db),
+                run_in_sandbox(&db, &storage_path, &workspace, &command),
             )
             .await
         }
