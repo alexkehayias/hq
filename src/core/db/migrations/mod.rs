@@ -13,7 +13,7 @@
 
 use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
-use tokio_rusqlite::rusqlite::{Connection, params};
+use tokio_rusqlite::rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 /// The signature of a migration's `up` or `down` function.
 pub type MigrationFn = fn(&Connection) -> Result<()>;
@@ -251,7 +251,7 @@ pub fn migrate(conn: &Connection) -> Result<Vec<Migration>> {
 
     with_foreign_keys_disabled(conn, || {
         for migration in &pending {
-            let tx = conn.unchecked_transaction()?;
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             (migration.up)(&tx).with_context(|| {
                 format!(
                     "migration {} ({}) failed",
@@ -310,7 +310,7 @@ pub fn rollback(conn: &Connection, steps: usize) -> Result<Vec<Migration>> {
     with_foreign_keys_disabled(conn, || {
         for migration in &migrations {
             let down = migration.down.expect("checked above");
-            let tx = conn.unchecked_transaction()?;
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             down(&tx).with_context(|| {
                 format!(
                     "rollback of migration {} ({}) failed",

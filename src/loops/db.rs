@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use anyhow::Result;
+use tokio_rusqlite::rusqlite::TransactionBehavior;
 use tokio_rusqlite::{Connection, rusqlite};
 
 use super::models::{Loop, LoopRun, RunStatus};
@@ -183,7 +184,7 @@ pub async fn insert_loop(db: &Connection, record: &Loop) -> Result<()> {
     let subscribe_channels = record.subscribe_channels.clone();
     let emit_channels = record.emit_channels.clone();
     db.call(move |conn| {
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO loop (id, title, system_prompt, tools) VALUES (?1, ?2, ?3, ?4)",
             rusqlite::params![id, title, system_prompt, tools],
@@ -213,7 +214,7 @@ pub async fn insert_loop(db: &Connection, record: &Loop) -> Result<()> {
 pub async fn delete_loop(db: &Connection, id: &str) -> Result<usize> {
     let id = id.to_string();
     let deleted = db.call(move |conn| {
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let session_ids = select_run_session_ids(&tx, &id)?;
         delete_transcript_sessions(&tx, &session_ids)?;
         tx.execute("DELETE FROM loop_run WHERE loop_id = ?1", [&id])?;
@@ -374,7 +375,7 @@ pub async fn mark_running_loop_runs_interrupted(db: &Connection) -> Result<usize
 pub async fn prune_loop_runs(db: &Connection, loop_id: &str, keep: usize) -> Result<usize> {
     let loop_id = loop_id.to_string();
     let removed = db.call(move |conn| {
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let stale_ids: Vec<String> = {
             let mut stmt = tx.prepare(
                 "SELECT id FROM loop_run
