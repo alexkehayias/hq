@@ -18,6 +18,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use tokio::sync::Mutex as AsyncMutex;
+use tokio_rusqlite::Connection;
 
 use super::public::{TerminalCwdResponse, TerminalRequest, TerminalResponse};
 use crate::public::ApiError;
@@ -94,12 +95,13 @@ async fn get_or_create_shell(
     storage_path: &str,
     workspace_path: &Path,
     workspace_id: &str,
+    db: &Connection,
 ) -> Result<Arc<AsyncMutex<Bash>>, ApiError> {
     if let Some(shell) = registry.get(workspace_id) {
         return Ok(shell);
     }
 
-    let bash = new_sandbox(storage_path, workspace_path, "/").await?;
+    let bash = new_sandbox(storage_path, workspace_path, "/", db).await?;
     Ok(registry.insert(workspace_id, Arc::new(AsyncMutex::new(bash))))
 }
 
@@ -172,8 +174,14 @@ pub async fn terminal_handler(
         return Ok((StatusCode::NOT_FOUND, "Workspace not found").into_response());
     }
 
-    let shell =
-        get_or_create_shell(&registry, &storage_path, &workspace_path, &workspace_id).await?;
+    let shell = get_or_create_shell(
+        &registry,
+        &storage_path,
+        &workspace_path,
+        &workspace_id,
+        &db,
+    )
+    .await?;
 
     let mut bash = shell.lock().await;
     let result = bash.exec(&body.command).await;

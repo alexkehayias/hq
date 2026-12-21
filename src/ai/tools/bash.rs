@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use tokio::fs;
+use tokio_rusqlite::Connection;
 
 #[derive(Serialize)]
 pub struct BashProps {
@@ -41,8 +42,10 @@ pub struct BashOutput {
 ///
 /// The CLI lives in a crate that sits above this library, so the library cannot
 /// reference it directly. The binary registers a factory at startup, and every
-/// sandbox created afterwards exposes `hq` as a command.
-pub type HqBuiltinFactory = Arc<dyn Fn(&str) -> Box<dyn Builtin> + Send + Sync>;
+/// sandbox created afterwards exposes `hq` as a command. The factory receives
+/// the shared database connection so CLI commands run in-process reuse it
+/// instead of opening a competing connection.
+pub type HqBuiltinFactory = Arc<dyn Fn(&str, Connection) -> Box<dyn Builtin> + Send + Sync>;
 
 static HQ_BUILTIN_FACTORY: OnceLock<HqBuiltinFactory> = OnceLock::new();
 
@@ -70,14 +73,21 @@ pub struct BashTool {
     storage_path: String,
     #[serde(skip_serializing)]
     workspace_path: PathBuf,
+    #[serde(skip_serializing)]
+    db: Connection,
 }
 
 #[async_trait]
 impl ToolCall for BashTool {
     async fn call(&self, args: &str) -> Result<String, Error> {
         let fn_args: BashArgs = parse_tool_args(args)?;
-        let result =
-            run_in_sandbox(&self.storage_path, &self.workspace_path, &fn_args.command).await?;
+        let result = run_in_sandbox(
+            &self.storage_path,
+            &self.workspace_path,
+            &fn_args.command,
+            &self.db,
+        )
+        .await?;
         Ok(serde_json::to_string(&result)?)
     }
 
@@ -90,12 +100,16 @@ impl Tool for BashTool {
     const NAME: &'static str = "bash";
 
     fn from_config(conf: &ToolConfig) -> Result<Self> {
-        Ok(Self::new(&conf.storage_path, &conf.session_id))
+        Ok(Self::new(
+            &conf.storage_path,
+            &conf.session_id,
+            conf.db.clone(),
+        ))
     }
 }
 
 impl BashTool {
-    pub fn new(storage_path: &str, session_id: &str) -> Self {
+    pub fn new(storage_path: &str, session_id: &str, db: Connection) -> Self {
         // Only allow access to the session's directory in the
         // workspace to avoid potential security issues from
         // overwriting files in another session
@@ -131,6 +145,7 @@ impl BashTool {
             function,
             storage_path: storage_path.to_string(),
             workspace_path,
+            db,
         }
     }
 }
@@ -144,6 +159,7 @@ pub async fn new_sandbox(
     storage_path: &str,
     workspace_path: &Path,
     cwd: impl Into<PathBuf>,
+    db: &Connection,
 ) -> Result<Bash> {
     let backend = RealFs::new(workspace_path, RealFsMode::ReadWrite)
         .await
@@ -154,7 +170,7 @@ pub async fn new_sandbox(
         .builtin("python", Box::new(PythonBuiltin::new(workspace_path)))
         .builtin("python3", Box::new(PythonBuiltin::new(workspace_path)));
     if let Some(factory) = HQ_BUILTIN_FACTORY.get() {
-        builder = builder.builtin("hq", factory(storage_path));
+        builder = builder.builtin("hq", factory(storage_path, db.clone()));
     }
     let mut bash = builder.cwd(cwd).build();
     bash.mount(SANDBOX_ROOT, fs)
@@ -184,10 +200,11 @@ pub async fn run_in_sandbox(
     storage_path: &str,
     workspace_path: &Path,
     command: &str,
+    db: &Connection,
 ) -> Result<BashOutput> {
     // Preserve bashkit's default starting directory for the agent's bash tool.
     fs::create_dir_all(workspace_path).await?;
-    let mut bash = new_sandbox(storage_path, workspace_path, DEFAULT_HOME).await?;
+    let mut bash = new_sandbox(storage_path, workspace_path, DEFAULT_HOME, db).await?;
 
     let output = bash.exec(command).await.map_err(|e| {
         // bashkit reports command-level failures (bad syntax, unsupported
@@ -219,7 +236,8 @@ mod tests {
             .await
             .ok();
         let session_id = Uuid::new_v4().to_string();
-        BashTool::new(&temp_dir, &session_id)
+        let db = Connection::open_in_memory().await.unwrap();
+        BashTool::new(&temp_dir, &session_id, db)
     }
 
     #[tokio::test]
@@ -396,8 +414,9 @@ mod tests {
         let session1_id = Uuid::new_v4().to_string();
         let session2_id = Uuid::new_v4().to_string();
 
-        let tool1 = BashTool::new(&temp_dir, &session1_id);
-        let tool2 = BashTool::new(&temp_dir, &session2_id);
+        let db = Connection::open_in_memory().await.unwrap();
+        let tool1 = BashTool::new(&temp_dir, &session1_id, db.clone());
+        let tool2 = BashTool::new(&temp_dir, &session2_id, db);
 
         // Session 1 creates a file in its workspace directory
         let session1_workspace = format!("{}/workspace/{}", temp_dir, session1_id);
@@ -434,8 +453,9 @@ mod tests {
         let session1_id = Uuid::new_v4().to_string();
         let session2_id = Uuid::new_v4().to_string();
 
-        let tool1 = BashTool::new(&temp_dir, &session1_id);
-        let tool2 = BashTool::new(&temp_dir, &session2_id);
+        let db = Connection::open_in_memory().await.unwrap();
+        let tool1 = BashTool::new(&temp_dir, &session1_id, db.clone());
+        let tool2 = BashTool::new(&temp_dir, &session2_id, db);
 
         // Create session 1's workspace with a file
         let session1_workspace = format!("{}/workspace/{}", temp_dir, session1_id);

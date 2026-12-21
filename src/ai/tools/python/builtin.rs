@@ -173,13 +173,17 @@ fn guest_error(err: anyhow::Error) -> ExecResult {
 mod tests {
     use crate::ai::tools::BashOutput;
     use crate::ai::tools::bash::run_in_sandbox;
+    use tokio_rusqlite::Connection;
     use uuid::Uuid;
 
     async fn run(command: &str) -> BashOutput {
         let temp_dir = std::env::temp_dir();
         let storage = temp_dir.to_string_lossy().into_owned();
         let workspace = temp_dir.join("workspace").join(Uuid::new_v4().to_string());
-        run_in_sandbox(&storage, &workspace, command).await.unwrap()
+        let db = Connection::open_in_memory().await.unwrap();
+        run_in_sandbox(&storage, &workspace, command, &db)
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
