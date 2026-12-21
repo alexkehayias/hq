@@ -7,6 +7,7 @@ use crate::routes::chat::TerminalRegistry;
 use crate::routes::chat::stream::ChatStreamRegistry;
 use hq::ai::skills::SkillRegistry;
 use hq::core::AppConfig;
+use hq::mcp::McpManager;
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct LastSelection {
@@ -28,10 +29,13 @@ pub struct AppState {
     // Interactive bashkit shells, keyed by session id, so working directory
     // and shell state persist across terminal commands.
     pub terminals: TerminalRegistry,
+    // Lazily connected MCP servers whose tools are offered to the agent.
+    pub mcp: Arc<McpManager>,
 }
 
 impl AppState {
     pub fn new(db: Connection, config: AppConfig, skill_registry: SkillRegistry) -> Self {
+        let mcp = Arc::new(McpManager::from_config(db.clone(), &config));
         Self {
             latest_selection: None,
             db,
@@ -39,6 +43,7 @@ impl AppState {
             skill_registry: Arc::new(RwLock::new(skill_registry)),
             streams: ChatStreamRegistry::default(),
             terminals: TerminalRegistry::default(),
+            mcp,
         }
     }
 }

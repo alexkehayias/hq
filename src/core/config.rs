@@ -25,6 +25,19 @@ pub fn fastembed_cache_dir() -> PathBuf {
     PathBuf::from(".fastembed_cache")
 }
 
+/// OAuth and endpoint configuration for the Google Workspace Gmail MCP server.
+#[derive(Clone, Debug)]
+pub struct GmailMcpConfig {
+    /// OAuth client ID for the Gmail MCP app.
+    pub client_id: String,
+    /// OAuth client secret for the Gmail MCP app.
+    pub client_secret: String,
+    /// OAuth redirect URI registered for the Gmail MCP app.
+    pub redirect_uri: String,
+    /// Endpoint of the Gmail MCP server.
+    pub url: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct AppConfig {
     pub notes_path: String,
@@ -37,6 +50,8 @@ pub struct AppConfig {
     pub note_search_api_url: String,
     pub gmail_api_client_id: String,
     pub gmail_api_client_secret: String,
+    /// Gmail MCP configuration. `None` disables the Gmail MCP server.
+    pub gmail_mcp: Option<GmailMcpConfig>,
     pub google_search_api_key: String,
     pub google_search_cx_id: String,
     pub openai_model: String,
@@ -44,6 +59,50 @@ pub struct AppConfig {
     pub openai_api_hostname: String,
     pub openai_api_key: String,
     pub system_message: String,
+}
+
+/// Build the Gmail MCP config only when every required env var is present.
+///
+/// The MCP server stays disabled otherwise so hq can run without Gmail MCP
+/// set up.
+fn gmail_mcp_config_from_env() -> Option<GmailMcpConfig> {
+    fn env_value(name: &str) -> Option<String> {
+        env::var(name).ok().filter(|value| !value.is_empty())
+    }
+
+    let client_id = env_value("HQ_GMAIL_MCP_CLIENT_ID");
+    let client_secret = env_value("HQ_GMAIL_MCP_CLIENT_SECRET");
+    let redirect_uri = env_value("HQ_GMAIL_MCP_REDIRECT_URI");
+    let url = env_value("HQ_GMAIL_MCP_URL");
+
+    match (client_id, client_secret, redirect_uri, url) {
+        (Some(client_id), Some(client_secret), Some(redirect_uri), Some(url)) => {
+            Some(GmailMcpConfig {
+                client_id,
+                client_secret,
+                redirect_uri,
+                url,
+            })
+        }
+        (client_id, client_secret, redirect_uri, url) => {
+            if [
+                client_id.as_deref(),
+                client_secret.as_deref(),
+                redirect_uri.as_deref(),
+                url.as_deref(),
+            ]
+            .iter()
+            .any(|value| value.is_some())
+            {
+                tracing::warn!(
+                    "Gmail MCP is disabled: set all of HQ_GMAIL_MCP_CLIENT_ID, \
+                     HQ_GMAIL_MCP_CLIENT_SECRET, HQ_GMAIL_MCP_REDIRECT_URI, \
+                     and HQ_GMAIL_MCP_URL to enable it"
+                );
+            }
+            None
+        }
+    }
 }
 
 impl Default for AppConfig {
@@ -65,6 +124,7 @@ impl Default for AppConfig {
             std::env::var("HQ_GMAIL_CLIENT_ID").expect("Missing HQ_GMAIL_CLIENT_ID");
         let gmail_api_client_secret =
             std::env::var("HQ_GMAIL_CLIENT_SECRET").expect("Missing HQ_GMAIL_CLIENT_SECRET");
+        let gmail_mcp = gmail_mcp_config_from_env();
         let openai_api_hostname =
             env::var("HQ_LOCAL_LLM_HOST").unwrap_or_else(|_| "https://api.openai.com".to_string());
         let openai_api_key =
@@ -91,6 +151,7 @@ impl Default for AppConfig {
             note_search_api_url: note_search_api_url.clone(),
             gmail_api_client_id,
             gmail_api_client_secret,
+            gmail_mcp,
             google_search_api_key,
             google_search_cx_id,
             openai_api_hostname,
