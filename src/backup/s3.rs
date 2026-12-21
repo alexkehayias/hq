@@ -100,13 +100,26 @@ async fn upload_to_url(
     Ok(())
 }
 
-/// Returns `(url, host_header, canonical_uri)` for the object, using
-/// virtual-hosted addressing (`<bucket>.s3.<region>.amazonaws.com/<key>`).
+/// Returns `(url, host_header, canonical_uri)` for the object.
+///
+/// Buckets without dots use virtual-hosted addressing
+/// (`<bucket>.s3.<region>.amazonaws.com/<key>`). Dotted bucket names fall back
+/// to path-style (`s3.<region>.amazonaws.com/<bucket>/<key>`), because the TLS
+/// certificate's `*.s3.<region>.amazonaws.com` wildcard only matches a single
+/// label and rejects names like `example.com.s3.<region>.amazonaws.com`.
 fn request_target(config: &S3Config, key: &str) -> (String, String, String) {
-    let host = format!("{}.s3.{}.amazonaws.com", config.bucket, config.region);
-    let canonical_uri = format!("/{}", encode_key(key));
-    let url = format!("https://{host}{canonical_uri}");
-    (url, host, canonical_uri)
+    let encoded_key = encode_key(key);
+    if config.bucket.contains('.') {
+        let host = format!("s3.{}.amazonaws.com", config.region);
+        let canonical_uri = format!("/{}/{}", config.bucket, encoded_key);
+        let url = format!("https://{host}{canonical_uri}");
+        (url, host, canonical_uri)
+    } else {
+        let host = format!("{}.s3.{}.amazonaws.com", config.bucket, config.region);
+        let canonical_uri = format!("/{}", encoded_key);
+        let url = format!("https://{host}{canonical_uri}");
+        (url, host, canonical_uri)
+    }
 }
 
 fn encode_key(key: &str) -> String {
@@ -201,6 +214,21 @@ mod tests {
             request_target(&config(), "snapshots/snapshot-20261220T090000Z.tar.gz");
         assert_eq!(host, "my-bucket.s3.us-east-1.amazonaws.com");
         assert_eq!(canonical_uri, "/snapshots/snapshot-20261220T090000Z.tar.gz");
+        assert_eq!(url, format!("https://{host}{canonical_uri}"));
+    }
+
+    #[test]
+    fn builds_path_style_target_for_dotted_bucket() {
+        let mut config = config();
+        config.bucket = "hq.example.com".to_string();
+        config.region = "us-west-2".to_string();
+        let (url, host, canonical_uri) =
+            request_target(&config, "snapshots/snapshot-20261220T090000Z.tar.gz");
+        assert_eq!(host, "s3.us-west-2.amazonaws.com");
+        assert_eq!(
+            canonical_uri,
+            "/hq.example.com/snapshots/snapshot-20261220T090000Z.tar.gz"
+        );
         assert_eq!(url, format!("https://{host}{canonical_uri}"));
     }
 
