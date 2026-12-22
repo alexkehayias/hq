@@ -4,10 +4,11 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use hq::core::AppConfig;
 use hq::core::db::async_db;
-use hq::jobs::{GenerateSessionTitles, PeriodicJob};
+use hq::jobs::{BackupSnapshot, GenerateSessionTitles, PeriodicJob};
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug)]
 pub enum JobId {
+    BackupSnapshot,
     GenerateSessionTitles,
 }
 
@@ -26,6 +27,7 @@ pub async fn run(id: JobId) -> Result<()> {
         .expect("Failed to connect to db");
 
     let job: Box<dyn PeriodicJob> = match id {
+        JobId::BackupSnapshot => Box::new(BackupSnapshot),
         JobId::GenerateSessionTitles => Box::new(GenerateSessionTitles),
     };
 

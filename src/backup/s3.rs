@@ -22,6 +22,21 @@ pub struct S3Config {
     pub session_token: Option<String>,
 }
 
+impl std::fmt::Debug for S3Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3Config")
+            .field("bucket", &self.bucket)
+            .field("region", &self.region)
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &"<redacted>")
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
 impl S3Config {
     pub fn object_key(&self, timestamp: &str) -> String {
         format!("{SNAPSHOT_PREFIX}/snapshot-{timestamp}.tar.gz")
