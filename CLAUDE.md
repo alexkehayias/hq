@@ -218,6 +218,24 @@ latest schema.
 - `tools/` - AI-callable tools (bash, calendar, email, memory, note_search, tasks, web_search)
 - `skills/` - dynamically loaded skill system
 
+### MCP (`src/mcp/`)
+- `mod.rs` - `rmcp` client over the Streamable HTTP transport, and the
+  lazily connected `McpManager` cached in `AppState`
+- `tool.rs` - `McpTool`, which adapts an MCP tool definition to an OpenAI
+  function tool (server-prefixed names, raw JSON Schema parameters)
+- The Google Workspace Gmail MCP server is optional. It is enabled only when
+  all of `HQ_GMAIL_MCP_CLIENT_ID`, `HQ_GMAIL_MCP_CLIENT_SECRET`,
+  `HQ_GMAIL_MCP_REDIRECT_URI`, and `HQ_GMAIL_MCP_URL` are set; otherwise the
+  server runs without Gmail MCP tools and the OAuth routes return 503.
+  `HQ_GMAIL_MCP_REDIRECT_URI` must match the callback URL registered in the
+  Google Cloud project. Visit `GET /oauth/gmail` to start authorization; the
+  callback derives the account email from the `email` scope and stores the
+  refresh token separately from the Gmail API token. The OAuth client must
+  have **Use this client for an AI-powered agent** enabled and the
+  `gmailmcp.googleapis.com` service enabled in the Google Cloud project.
+- MCP tools are appended to the chat tool list on demand; an unreachable
+  server logs an error and the turn continues without its tools.
+
 ### API Server (`crates/api/src/`)
 Routes built with Axum:
 - `/api/chat` - chat sessions and streaming completions
@@ -228,6 +246,7 @@ Routes built with Axum:
 - `/api/push` - web push notification subscriptions
 - `/api/webhook` - inbound webhook handling
 - `/api/metrics` - usage metrics
+- `/oauth/gmail` - start Gmail MCP OAuth; `/oauth/gmail/callback` stores the refresh token
 
 #### Adding a New API Endpoint
 
@@ -293,7 +312,10 @@ Subcommands via clap: `init`, `migrate`, `serve`, `index`, `rebuild`, `query`, `
 | `HQ_LOCAL_LLM_MODEL` | Model name (default: gpt-4.1-mini) |
 | `HQ_LOCAL_DECISION_MODEL` | Decisions API model (default: `HQ_LOCAL_LLM_MODEL`) |
 | `HQ_NOTES_REPO_URL` | Git repo URL for notes |
-| `HQ_GMAIL_CLIENT_ID/SECRET` | Gmail OAuth credentials |
+| `HQ_GMAIL_CLIENT_ID/SECRET` | Gmail API OAuth credentials |
+| `HQ_GMAIL_MCP_CLIENT_ID/SECRET` | Gmail MCP app OAuth credentials (optional; all MCP vars required to enable) |
+| `HQ_GMAIL_MCP_REDIRECT_URI` | Gmail MCP OAuth callback URL (optional; all MCP vars required to enable) |
+| `HQ_GMAIL_MCP_URL` | Gmail MCP endpoint (optional; all MCP vars required to enable) |
 | `HQ_VAPID_KEY_PATH` | Web push notification keys |
 | `HQ_S3_BUCKET` | S3 bucket for snapshot backups (`hq backup snapshot`) |
 | `HQ_S3_ACCESS_KEY_ID` / `HQ_S3_SECRET_ACCESS_KEY` | S3 credentials |
