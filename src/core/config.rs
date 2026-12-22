@@ -1,6 +1,8 @@
 use std::env;
 use std::path::PathBuf;
 
+use crate::backup::S3Config;
+
 /// Returns the directory for caching fastembed model files.
 ///
 /// Checks `HQ_FASTEMBED_CACHE_DIR` env var first. Falls back to
@@ -44,6 +46,9 @@ pub struct AppConfig {
     pub openai_api_hostname: String,
     pub openai_api_key: String,
     pub system_message: String,
+    /// S3 configuration for periodic snapshot backups, if configured via
+    /// `HQ_S3_BUCKET`, `HQ_S3_ACCESS_KEY_ID`, and `HQ_S3_SECRET_ACCESS_KEY`.
+    pub backup_s3: Option<S3Config>,
 }
 
 impl Default for AppConfig {
@@ -79,6 +84,7 @@ impl Default for AppConfig {
             .expect("Missing env var HQ_GOOGLE_SEARCH_API_KEY");
         let google_search_cx_id = std::env::var("HQ_GOOGLE_SEARCH_CX_ID")
             .expect("Missing env var HQ_GOOGLE_SEARCH_CX_ID");
+        let backup_s3 = backup_s3_from_env();
 
         Self {
             notes_path: notes_path.clone(),
@@ -98,6 +104,44 @@ impl Default for AppConfig {
             openai_model,
             openai_decision_model,
             system_message,
+            backup_s3,
         }
     }
+}
+
+/// Read S3 backup configuration from the environment.
+///
+/// Returns `None` when the required variables are absent, so the server can
+/// run without backups configured. A partially configured environment is
+/// treated as unconfigured and logged.
+fn backup_s3_from_env() -> Option<S3Config> {
+    let bucket = env::var("HQ_S3_BUCKET").ok();
+    let access_key_id = env::var("HQ_S3_ACCESS_KEY_ID").ok();
+    let secret_access_key = env::var("HQ_S3_SECRET_ACCESS_KEY").ok();
+
+    let any_set = bucket.is_some() || access_key_id.is_some() || secret_access_key.is_some();
+    let (Some(bucket), Some(access_key_id), Some(secret_access_key)) =
+        (bucket, access_key_id, secret_access_key)
+    else {
+        if any_set {
+            tracing::warn!(
+                "S3 backup is partially configured; set HQ_S3_BUCKET, \
+                 HQ_S3_ACCESS_KEY_ID, and HQ_S3_SECRET_ACCESS_KEY to enable it"
+            );
+        }
+        return None;
+    };
+
+    let region = env::var("HQ_S3_REGION").unwrap_or_else(|_| "us-east-1".to_string());
+    let session_token = env::var("HQ_S3_SESSION_TOKEN")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+
+    Some(S3Config {
+        bucket,
+        region,
+        access_key_id,
+        secret_access_key,
+        session_token,
+    })
 }

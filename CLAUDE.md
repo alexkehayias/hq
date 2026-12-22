@@ -273,6 +273,7 @@ async fn my_handler(
 Periodic jobs spawned on server start using Tokio tasks:
 - `GenerateSessionTitles` - auto-titles chat sessions
 - `GitSync` - syncs the notes repository
+- `BackupSnapshot` - uploads a snapshot backup to S3 every 24 hours (skipped when S3 is not configured)
 
 ### External Integrations (`src/google/`)
 - Gmail API via OAuth2
