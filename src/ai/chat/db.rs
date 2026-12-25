@@ -22,16 +22,27 @@ pub async fn insert_chat_message(
     let data = json!(msg).to_string();
     let id = db
         .call(move |conn| {
-            let mut stmt =
-                conn.prepare("INSERT INTO chat_message (session_id, data) VALUES (?, ?)")?;
-            stmt.execute([s_id.clone(), data])?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-            // Return the id using a separate query since we can't get it from last_insert_rowid
-            let id: String = conn.query_row(
-                "SELECT id FROM chat_message WHERE rowid = last_insert_rowid()",
-                [],
-                |row| row.get(0),
-            )?;
+            // The session can be deleted while a turn is in flight (loop run
+            // pruning removes old transcript sessions, or a loop is deleted).
+            // Ensure the parent row exists so the chat_message foreign key
+            // holds; an existing session is left untouched.
+            tx.execute("INSERT OR IGNORE INTO session (id) VALUES (?)", [&s_id])?;
+
+            let id = {
+                let mut stmt =
+                    tx.prepare("INSERT INTO chat_message (session_id, data) VALUES (?, ?)")?;
+                stmt.execute([s_id.clone(), data])?;
+
+                // Return the id using a separate query since we can't get it from last_insert_rowid
+                tx.query_row(
+                    "SELECT id FROM chat_message WHERE rowid = last_insert_rowid()",
+                    [],
+                    |row| row.get(0),
+                )?
+            };
+            tx.commit()?;
             Ok::<_, rusqlite::Error>(id)
         })
         .await?;
