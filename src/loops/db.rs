@@ -5,6 +5,7 @@ use tokio_rusqlite::rusqlite::TransactionBehavior;
 use tokio_rusqlite::{Connection, rusqlite};
 
 use super::models::{Loop, LoopRun, RunStatus};
+use crate::ai::chat::BACKGROUND_TAG;
 
 pub async fn find_all_loops(db: &Connection) -> Result<Vec<Loop>> {
     let loops = db.call(|conn| {
@@ -437,6 +438,10 @@ fn select_session_ids_for_runs(
 
 /// Delete transcript sessions in dependency order. Foreign keys are ON, so
 /// child rows must go before the `session` parent.
+///
+/// Only sessions that still carry [`BACKGROUND_TAG`] are deleted. A user who
+/// continues a run's transcript adopts the session (the chat handler removes
+/// the tag), so deleting its run must leave that conversation intact.
 fn delete_transcript_sessions(
     tx: &rusqlite::Transaction,
     session_ids: &[String],
@@ -445,17 +450,32 @@ fn delete_transcript_sessions(
         return Ok(());
     }
     let ids_json = serde_json::to_string(session_ids).unwrap();
+    let owned_ids: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT st.session_id FROM session_tag st
+             JOIN tag t ON t.id = st.tag_id
+             WHERE t.name = ?1
+               AND st.session_id IN (SELECT value FROM json_each(?2))",
+        )?;
+        stmt.query_map(rusqlite::params![BACKGROUND_TAG, &ids_json], |i| i.get(0))?
+            .filter_map(Result::ok)
+            .collect()
+    };
+    if owned_ids.is_empty() {
+        return Ok(());
+    }
+    let owned_json = serde_json::to_string(&owned_ids).unwrap();
     tx.execute(
         "DELETE FROM chat_message WHERE session_id IN (SELECT value FROM json_each(?1))",
-        [&ids_json],
+        [&owned_json],
     )?;
     tx.execute(
         "DELETE FROM session_tag WHERE session_id IN (SELECT value FROM json_each(?1))",
-        [&ids_json],
+        [&owned_json],
     )?;
     tx.execute(
         "DELETE FROM session WHERE id IN (SELECT value FROM json_each(?1))",
-        [&ids_json],
+        [&owned_json],
     )?;
     Ok(())
 }
@@ -672,14 +692,53 @@ mod tests {
         assert_eq!(missing, 0);
     }
 
+    /// Insert a loop run's transcript session the way the supervisor creates
+    /// it: a `session` row tagged `background`.
     async fn insert_raw_session(db: &Connection, id: &str) {
         let id = id.to_string();
         db.call(move |conn| {
             conn.execute("INSERT INTO session (id) VALUES (?1)", [&id])?;
+            conn.execute(
+                "INSERT OR IGNORE INTO tag (name) VALUES (?1)",
+                [BACKGROUND_TAG],
+            )?;
+            conn.execute(
+                "INSERT INTO session_tag (session_id, tag_id)
+                 SELECT ?1, id FROM tag WHERE name = ?2",
+                rusqlite::params![&id, BACKGROUND_TAG],
+            )?;
             Ok::<_, rusqlite::Error>(())
         })
         .await
         .unwrap();
+    }
+
+    /// Remove the `background` tag, as the chat handler does when a user
+    /// continues a run's transcript.
+    async fn adopt_session(db: &Connection, id: &str) {
+        let id = id.to_string();
+        db.call(move |conn| {
+            conn.execute(
+                "DELETE FROM session_tag
+                 WHERE session_id = ?1
+                   AND tag_id IN (SELECT id FROM tag WHERE name = ?2)",
+                rusqlite::params![&id, BACKGROUND_TAG],
+            )?;
+            Ok::<_, rusqlite::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn count_sessions(db: &Connection, id: &str) -> i64 {
+        let id = id.to_string();
+        db.call(move |conn| {
+            conn.query_row("SELECT COUNT(*) FROM session WHERE id = ?1", [&id], |row| {
+                row.get(0)
+            })
+        })
+        .await
+        .unwrap()
     }
 
     async fn count_runs(db: &Connection, loop_id: &str) -> i64 {
@@ -844,6 +903,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prune_loop_runs_keeps_adopted_transcripts() {
+        let (_dir, db) = setup_db().await;
+        insert_raw_channel(&db, "alpha", "socket").await;
+        insert_raw_channel(&db, "beta", "server").await;
+        insert_loop(&db, &sample_loop()).await.unwrap();
+        for i in 0..5 {
+            let id = format!("run-{i}");
+            insert_raw_session(&db, &id).await;
+            insert_loop_run(&db, &id, "loop-1", "alpha", "event")
+                .await
+                .unwrap();
+        }
+        // The user continued run-0's transcript; it is no longer background.
+        adopt_session(&db, "run-0").await;
+
+        let removed = prune_loop_runs(&db, "loop-1", 2).await.unwrap();
+        assert_eq!(removed, 3);
+        assert_eq!(count_runs(&db, "loop-1").await, 2);
+
+        // The adopted transcript survives alongside the newest runs; the
+        // background-owned stale transcripts are removed.
+        assert_eq!(count_sessions(&db, "run-0").await, 1);
+        assert_eq!(count_sessions(&db, "run-1").await, 0);
+        assert_eq!(count_sessions(&db, "run-2").await, 0);
+        assert_eq!(count_sessions(&db, "run-3").await, 1);
+        assert_eq!(count_sessions(&db, "run-4").await, 1);
+    }
+
+    #[tokio::test]
+    async fn prune_loop_runs_only_touches_its_loop() {
+        let (_dir, db) = setup_db().await;
+        insert_raw_channel(&db, "alpha", "socket").await;
+        insert_raw_channel(&db, "beta", "server").await;
+        insert_loop(&db, &sample_loop()).await.unwrap();
+        let mut other = sample_loop();
+        other.id = "loop-2".to_string();
+        insert_loop(&db, &other).await.unwrap();
+
+        for id in ["a-0", "a-1"] {
+            insert_raw_session(&db, id).await;
+            insert_loop_run(&db, id, "loop-1", "alpha", "event")
+                .await
+                .unwrap();
+        }
+        for id in ["b-0", "b-1"] {
+            insert_raw_session(&db, id).await;
+            insert_loop_run(&db, id, "loop-2", "alpha", "event")
+                .await
+                .unwrap();
+        }
+
+        let removed = prune_loop_runs(&db, "loop-1", 1).await.unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(count_runs(&db, "loop-1").await, 1);
+        assert_eq!(count_runs(&db, "loop-2").await, 2);
+        assert_eq!(count_sessions(&db, "a-0").await, 0);
+        assert_eq!(count_sessions(&db, "b-0").await, 1);
+        assert_eq!(count_sessions(&db, "b-1").await, 1);
+    }
+
+    #[tokio::test]
     async fn delete_loop_removes_runs_and_transcripts() {
         let (_dir, db) = setup_db().await;
         insert_raw_channel(&db, "alpha", "socket").await;
@@ -857,16 +977,29 @@ mod tests {
         delete_loop(&db, "loop-1").await.unwrap();
 
         assert_eq!(count_runs(&db, "loop-1").await, 0);
-        let sessions: i64 = db
-            .call(|conn| {
-                conn.query_row(
-                    "SELECT COUNT(*) FROM session WHERE id = 'run-1'",
-                    [],
-                    |row| row.get(0),
-                )
-            })
+        assert_eq!(count_sessions(&db, "run-1").await, 0);
+    }
+
+    #[tokio::test]
+    async fn delete_loop_leaves_adopted_transcripts() {
+        let (_dir, db) = setup_db().await;
+        insert_raw_channel(&db, "alpha", "socket").await;
+        insert_raw_channel(&db, "beta", "server").await;
+        insert_loop(&db, &sample_loop()).await.unwrap();
+        insert_raw_session(&db, "run-1").await;
+        insert_loop_run(&db, "run-1", "loop-1", "alpha", "event")
             .await
             .unwrap();
-        assert_eq!(sessions, 0);
+        insert_raw_session(&db, "run-2").await;
+        insert_loop_run(&db, "run-2", "loop-1", "alpha", "event")
+            .await
+            .unwrap();
+        adopt_session(&db, "run-2").await;
+
+        delete_loop(&db, "loop-1").await.unwrap();
+
+        assert_eq!(count_runs(&db, "loop-1").await, 0);
+        assert_eq!(count_sessions(&db, "run-1").await, 0);
+        assert_eq!(count_sessions(&db, "run-2").await, 1);
     }
 }

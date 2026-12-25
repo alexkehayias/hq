@@ -8,7 +8,7 @@ use tokio_rusqlite::Connection;
 use uuid::Uuid;
 
 use super::attachments::hydrate_images;
-use super::db::{get_or_create_session, insert_chat_message, session_exists};
+use super::db::{get_or_create_session, insert_chat_message};
 use super::models::{SessionMode, Transcript};
 use super::truncate::truncate_tool_output;
 use crate::ai::chat::middleware::{MiddlewareAction, ToolCallMiddleware};
@@ -213,18 +213,7 @@ impl Chat {
 
         // Store the new messages in the DB
         // ChatBuilder enforces that these are always set together
-        if let (Some(db), Some(session_id), Some(tags)) = (&self.db, &self.session_id, &self.tags) {
-            // A concurrent cleanup (e.g. pruning a loop's old run transcripts)
-            // can delete the session while the model call is in flight.
-            // Recreate it with its tags and restore the user message so the
-            // reply is still persisted (and stays background-tagged for loop
-            // runs) instead of tripping the chat_message foreign key.
-            if !session_exists(db, session_id).await? {
-                let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
-                get_or_create_session(db, session_id, &tags, SessionMode::Chat).await?;
-                insert_chat_message(db, session_id, &msg).await?;
-            }
-
+        if let (Some(db), Some(session_id), Some(_)) = (&self.db, &self.session_id, &self.tags) {
             // Save each message
             for m in messages.iter() {
                 self.transcript.push(m.clone());
@@ -1074,136 +1063,6 @@ Test skill body content."#;
         // 2. Tool call response
         // 3. Assistant's final content
         assert_eq!(messages.len(), 3);
-    }
-
-    /// A session can be deleted while a turn is in flight — for example, loop
-    /// run pruning removes old transcript sessions, or `delete_loop` removes
-    /// them, while the model call is streaming. Persisting the reply must not
-    /// fail on the `chat_message.session_id` foreign key.
-    #[tokio::test]
-    async fn test_chat_turn_survives_session_deleted_mid_turn() {
-        use crate::core::db::{async_db, initialize_db};
-        use tokio_rusqlite::rusqlite;
-
-        let dir = tempfile::tempdir().unwrap();
-        let db = async_db(dir.path().to_str().unwrap()).await.unwrap();
-        db.call(|conn| {
-            initialize_db(conn).unwrap();
-            Ok::<_, rusqlite::Error>(())
-        })
-        .await
-        .unwrap();
-
-        let mut server = mockito::Server::new_async().await;
-
-        let tool_call_response = r#"{
-            "id": "chatcmpl-123",
-            "object": "chat.completion",
-            "created": 1694268190,
-            "model": "gpt-4",
-            "choices": [{
-                "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "tool_calls": [{
-                        "id": "call_abc123",
-                        "type": "function",
-                        "function": {
-                            "name": "delete_session",
-                            "arguments": "{}"
-                        }
-                    }]
-                },
-                "finish_reason": "tool_calls"
-            }]
-        }"#;
-
-        let final_response = r#"{
-            "id": "chatcmpl-124",
-            "object": "chat.completion",
-            "created": 1694268191,
-            "model": "gpt-4",
-            "choices": [{
-                "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "content": "Done."
-                },
-                "finish_reason": "stop"
-            }]
-        }"#;
-
-        let _mock1 = server
-            .mock("POST", "/v1/chat/completions")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(tool_call_response)
-            .create();
-        let _mock2 = server
-            .mock("POST", "/v1/chat/completions")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(final_response)
-            .create();
-
-        #[derive(serde::Serialize)]
-        struct DeleteSessionTool {
-            #[serde(skip)]
-            db: Connection,
-        }
-        #[async_trait::async_trait]
-        impl crate::openai::ToolCall for DeleteSessionTool {
-            async fn call(&self, _args: &str) -> anyhow::Result<String> {
-                let db = self.db.clone();
-                db.call(move |conn| {
-                    conn.execute("DELETE FROM chat_message WHERE session_id = 'sess-1'", [])?;
-                    conn.execute("DELETE FROM session WHERE id = 'sess-1'", [])?;
-                    Ok::<_, rusqlite::Error>(())
-                })
-                .await?;
-                Ok("session deleted".to_string())
-            }
-            fn function_name(&self) -> String {
-                "delete_session".to_string()
-            }
-        }
-
-        let url = server.url();
-        let tools =
-            vec![Box::new(DeleteSessionTool { db: db.clone() }) as crate::openai::BoxedToolCall];
-        let mut chat = ChatBuilder::new(&url, "test-key", "gpt-4")
-            .database(&db, Some("sess-1"), None)
-            .tools(tools)
-            .build();
-
-        let result = chat.next_msg(Message::new(Role::User, "Hi")).await;
-        assert!(result.is_ok(), "turn failed: {:?}", result.err());
-
-        let (session_exists, message_count, has_user): (bool, i64, bool) = db
-            .call(|conn| {
-                let session_exists: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM session WHERE id = 'sess-1')",
-                    [],
-                    |row| row.get(0),
-                )?;
-                let message_count: i64 = conn.query_row(
-                    "SELECT COUNT(*) FROM chat_message WHERE session_id = 'sess-1'",
-                    [],
-                    |row| row.get(0),
-                )?;
-                let has_user: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM chat_message
-                     WHERE session_id = 'sess-1' AND json_extract(data, '$.role') = 'user')",
-                    [],
-                    |row| row.get(0),
-                )?;
-                Ok::<_, rusqlite::Error>((session_exists, message_count, has_user))
-            })
-            .await
-            .unwrap();
-        assert!(session_exists, "session should be recreated");
-        assert!(message_count > 0, "reply should be persisted");
-        assert!(has_user, "user message should be restored");
     }
 
     #[tokio::test]
