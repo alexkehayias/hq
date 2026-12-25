@@ -49,6 +49,30 @@ pub async fn get_or_create_session(
     tags: &[&str],
     mode: SessionMode,
 ) -> Result<Session, Error> {
+    upsert_session(db, session_id, tags, mode, false).await
+}
+
+/// Upserts a user-facing chat session and clears the `background` tag.
+///
+/// Loop run transcripts are tagged [`BACKGROUND_TAG`] and deleted along with
+/// their run when old runs are pruned. Once the user sends a message in one it
+/// becomes a normal chat session, so the tag is removed and pruning leaves it
+/// alone.
+pub async fn get_or_create_user_session(
+    db: &Connection,
+    session_id: &str,
+    mode: SessionMode,
+) -> Result<Session, Error> {
+    upsert_session(db, session_id, &[], mode, true).await
+}
+
+async fn upsert_session(
+    db: &Connection,
+    session_id: &str,
+    tags: &[&str],
+    mode: SessionMode,
+    clear_background: bool,
+) -> Result<Session, Error> {
     let session_id_owned = session_id.to_owned(); // String
     let tag_names: Vec<String> = tags
         .iter()
@@ -96,6 +120,15 @@ RETURNING id, mode",
                         [&session_id_owned, &tag_id.to_string()],
                     )?;
                 }
+            }
+
+            if clear_background {
+                tx.execute(
+                    "DELETE FROM session_tag
+                     WHERE session_id = ?1
+                       AND tag_id IN (SELECT id FROM tag WHERE name = ?2)",
+                    rusqlite::params![session_id_owned, BACKGROUND_TAG],
+                )?;
             }
 
             tx.commit()?;
@@ -563,6 +596,46 @@ mod tests {
         assert!(
             total_tags >= 2,
             "tags should be preserved (shared across sessions), got {total_tags}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_get_or_create_user_session_clears_background_tag() {
+        let (db, _dir) = test_db().await;
+
+        get_or_create_session(
+            &db,
+            "run-1",
+            &[BACKGROUND_TAG, "custom-tag"],
+            SessionMode::Chat,
+        )
+        .await
+        .unwrap();
+
+        get_or_create_user_session(&db, "run-1", SessionMode::Chat)
+            .await
+            .unwrap();
+
+        // The background tag is cleared; unrelated tags are kept.
+        assert_eq!(
+            count_rows(
+                &db,
+                "SELECT COUNT(*) FROM session_tag st JOIN tag t ON t.id = st.tag_id
+                 WHERE st.session_id = ? AND t.name = 'background'",
+                "run-1"
+            )
+            .await,
+            0
+        );
+        assert_eq!(
+            count_rows(
+                &db,
+                "SELECT COUNT(*) FROM session_tag st JOIN tag t ON t.id = st.tag_id
+                 WHERE st.session_id = ? AND t.name = 'custom-tag'",
+                "run-1"
+            )
+            .await,
+            1
         );
     }
 }

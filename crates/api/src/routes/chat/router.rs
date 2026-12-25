@@ -32,7 +32,7 @@ use hq::ai::chat::models::SessionMode;
 use hq::ai::chat::workspace::{ensure_workspace, workspace_root};
 use hq::ai::chat::{
     ChatBuilder, InfiniteLoopDetector, InvisibleCharFilter, ToolSecurityMiddleware,
-    find_chat_session_by_id, find_session_title, get_or_create_session, insert_chat_message,
+    find_chat_session_by_id, find_session_title, get_or_create_user_session, insert_chat_message,
     set_session_mode, user_message_with_attachments,
 };
 use hq::ai::tools::{
@@ -436,7 +436,7 @@ async fn chat_handler(
 
     // Parse message using slash command system
     let slash_cmd = payload.message.parse()?;
-    let session = get_or_create_session(&db, &session_id, &[], SessionMode::Chat).await?;
+    let session = get_or_create_user_session(&db, &session_id, SessionMode::Chat).await?;
     ensure_workspace(&storage_path_owned, &workspace_id).await?;
     let current_mode = session.mode;
 
