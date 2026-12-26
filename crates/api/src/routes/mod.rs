@@ -9,6 +9,7 @@ mod kv;
 pub mod loops;
 pub mod metrics;
 pub mod notes;
+pub mod oauth;
 pub mod push;
 pub mod skills;
 pub mod web;

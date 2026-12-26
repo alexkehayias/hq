@@ -19,7 +19,7 @@ impl ServiceKind {
 pub async fn run(service: ServiceKind, vec_db_path: &str) -> Result<()> {
     match service {
         ServiceKind::Gmail => {
-            use hq::google::oauth::exchange_code_for_token;
+            use hq::google::oauth::{authorization_url, exchange_code_for_token};
 
             // Prompt the user for their email address
             print!("Enter the email address you are authenticating: ");
@@ -37,12 +37,7 @@ pub async fn run(service: ServiceKind, vec_db_path: &str) -> Result<()> {
             let redirect_uri = std::env::var("HQ_GMAIL_REDIRECT_URI")
                 .unwrap_or_else(|_| "urn:ietf:wg:oauth:2.0:oob".to_string());
             let scope = "https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/calendar.calendars.readonly https://www.googleapis.com/auth/calendar.events.readonly";
-            let auth_url = format!(
-                "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent",
-                urlencoding::encode(&client_id),
-                urlencoding::encode(&redirect_uri),
-                urlencoding::encode(scope)
-            );
+            let auth_url = authorization_url(&client_id, &redirect_uri, scope);
             println!(
                 "\nPlease open the following URL in your browser and authorize access:\n\n{}\n",
                 auth_url

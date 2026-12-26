@@ -30,7 +30,10 @@ pub fn app(shared_state: Arc<RwLock<AppState>>) -> Router {
 
     let router = Router::new()
         // API routes
-        .nest("/api", routes::router());
+        .nest("/api", routes::router())
+        // OAuth callback and initiation routes (registered at the root so the
+        // redirect URI matches https://<host>/oauth/gmail/callback)
+        .nest("/oauth", routes::oauth::router());
 
     // Static assets: embedded in the binary (prod), or served from disk (dev).
     let router = assets::attach_assets(router);

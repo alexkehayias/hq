@@ -172,8 +172,8 @@ This skill has scripts and references.
         use std::sync::{Arc, RwLock};
 
         use hq::ai::skills::SkillRegistry;
-        use hq::core::AppConfig;
         use hq::core::db::async_db;
+        use hq::core::{AppConfig, GmailMcpConfig};
         use hq_api::{AppState, app};
 
         let temp_dir = std::env::temp_dir();
@@ -209,6 +209,12 @@ This skill has scripts and references.
             note_search_api_url: String::from("http://localhost:2222"),
             gmail_api_client_id: String::from("test_client_id"),
             gmail_api_client_secret: String::from("test_client_secret"),
+            gmail_mcp: Some(GmailMcpConfig {
+                client_id: String::from("test_mcp_client_id"),
+                client_secret: String::from("test_mcp_client_secret"),
+                redirect_uri: String::from("https://example.com/oauth/gmail/callback"),
+                url: String::from("https://gmailmcp.googleapis.com/mcp/v1"),
+            }),
             google_search_api_key: String::from("test_google_search_key"),
             google_search_cx_id: String::from("test_cx_id"),
             openai_model: String::from("gpt-4o"),
