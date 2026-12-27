@@ -27,6 +27,9 @@ pub fn fastembed_cache_dir() -> PathBuf {
     PathBuf::from(".fastembed_cache")
 }
 
+/// Default endpoint for the Google Workspace Gmail MCP server.
+const GMAIL_MCP_URL: &str = "https://gmailmcp.googleapis.com/mcp/v1";
+
 /// OAuth and endpoint configuration for the Google Workspace Gmail MCP server.
 #[derive(Clone, Debug)]
 pub struct GmailMcpConfig {
@@ -52,8 +55,9 @@ pub struct AppConfig {
     pub note_search_api_url: String,
     pub gmail_api_client_id: String,
     pub gmail_api_client_secret: String,
-    /// Gmail MCP configuration. `None` disables the Gmail MCP server.
-    pub gmail_mcp: Option<GmailMcpConfig>,
+    /// Gmail MCP configuration. Reuses the Gmail OAuth credentials by default
+    /// so the MCP OAuth endpoints are always enabled.
+    pub gmail_mcp: GmailMcpConfig,
     pub google_search_api_key: String,
     pub google_search_cx_id: String,
     pub openai_model: String,
@@ -66,48 +70,68 @@ pub struct AppConfig {
     pub backup_s3: Option<S3Config>,
 }
 
-/// Build the Gmail MCP config only when every required env var is present.
+/// Optional environment overrides for [`gmail_mcp_config`].
+#[derive(Default)]
+struct GmailMcpOverrides {
+    client_id: Option<String>,
+    client_secret: Option<String>,
+    redirect_uri: Option<String>,
+    url: Option<String>,
+}
+
+/// Resolve the Gmail MCP config from the base OAuth credentials and overrides.
+fn gmail_mcp_config(
+    client_id: String,
+    client_secret: String,
+    note_search_api_url: &str,
+    overrides: GmailMcpOverrides,
+) -> GmailMcpConfig {
+    let client_id = overrides.client_id.unwrap_or(client_id);
+    let client_secret = overrides.client_secret.unwrap_or(client_secret);
+    let redirect_uri = overrides.redirect_uri.unwrap_or_else(|| {
+        format!(
+            "{}/oauth/gmail/callback",
+            note_search_api_url.trim_end_matches('/')
+        )
+    });
+    let url = overrides.url.unwrap_or_else(|| GMAIL_MCP_URL.to_string());
+
+    GmailMcpConfig {
+        client_id,
+        client_secret,
+        redirect_uri,
+        url,
+    }
+}
+
+/// Build the Gmail MCP config from the environment.
 ///
-/// The MCP server stays disabled otherwise so hq can run without Gmail MCP
-/// set up.
-fn gmail_mcp_config_from_env() -> Option<GmailMcpConfig> {
+/// The Gmail OAuth credentials (`HQ_GMAIL_CLIENT_ID` / `HQ_GMAIL_CLIENT_SECRET`)
+/// are reused by default so the MCP OAuth endpoints are enabled whenever the
+/// server runs. `HQ_GMAIL_MCP_CLIENT_ID` / `HQ_GMAIL_MCP_CLIENT_SECRET`
+/// optionally override the OAuth client, `HQ_GMAIL_MCP_REDIRECT_URI` overrides
+/// the callback URL (which otherwise points at this server's
+/// `/oauth/gmail/callback`), and `HQ_GMAIL_MCP_URL` overrides the MCP endpoint.
+fn gmail_mcp_config_from_env(
+    client_id: String,
+    client_secret: String,
+    note_search_api_url: &str,
+) -> GmailMcpConfig {
     fn env_value(name: &str) -> Option<String> {
         env::var(name).ok().filter(|value| !value.is_empty())
     }
 
-    let client_id = env_value("HQ_GMAIL_MCP_CLIENT_ID");
-    let client_secret = env_value("HQ_GMAIL_MCP_CLIENT_SECRET");
-    let redirect_uri = env_value("HQ_GMAIL_MCP_REDIRECT_URI");
-    let url = env_value("HQ_GMAIL_MCP_URL");
-
-    match (client_id, client_secret, redirect_uri, url) {
-        (Some(client_id), Some(client_secret), Some(redirect_uri), Some(url)) => {
-            Some(GmailMcpConfig {
-                client_id,
-                client_secret,
-                redirect_uri,
-                url,
-            })
-        }
-        (client_id, client_secret, redirect_uri, url) => {
-            if [
-                client_id.as_deref(),
-                client_secret.as_deref(),
-                redirect_uri.as_deref(),
-                url.as_deref(),
-            ]
-            .iter()
-            .any(|value| value.is_some())
-            {
-                tracing::warn!(
-                    "Gmail MCP is disabled: set all of HQ_GMAIL_MCP_CLIENT_ID, \
-                     HQ_GMAIL_MCP_CLIENT_SECRET, HQ_GMAIL_MCP_REDIRECT_URI, \
-                     and HQ_GMAIL_MCP_URL to enable it"
-                );
-            }
-            None
-        }
-    }
+    gmail_mcp_config(
+        client_id,
+        client_secret,
+        note_search_api_url,
+        GmailMcpOverrides {
+            client_id: env_value("HQ_GMAIL_MCP_CLIENT_ID"),
+            client_secret: env_value("HQ_GMAIL_MCP_CLIENT_SECRET"),
+            redirect_uri: env_value("HQ_GMAIL_MCP_REDIRECT_URI"),
+            url: env_value("HQ_GMAIL_MCP_URL"),
+        },
+    )
 }
 
 impl Default for AppConfig {
@@ -129,7 +153,11 @@ impl Default for AppConfig {
             std::env::var("HQ_GMAIL_CLIENT_ID").expect("Missing HQ_GMAIL_CLIENT_ID");
         let gmail_api_client_secret =
             std::env::var("HQ_GMAIL_CLIENT_SECRET").expect("Missing HQ_GMAIL_CLIENT_SECRET");
-        let gmail_mcp = gmail_mcp_config_from_env();
+        let gmail_mcp = gmail_mcp_config_from_env(
+            gmail_api_client_id.clone(),
+            gmail_api_client_secret.clone(),
+            &note_search_api_url,
+        );
         let openai_api_hostname =
             env::var("HQ_LOCAL_LLM_HOST").unwrap_or_else(|_| "https://api.openai.com".to_string());
         let openai_api_key =
@@ -205,4 +233,47 @@ fn backup_s3_from_env() -> Option<S3Config> {
         secret_access_key,
         session_token,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gmail_mcp_reuses_gmail_oauth_credentials_by_default() {
+        let config = gmail_mcp_config(
+            "client-id".to_string(),
+            "client-secret".to_string(),
+            "https://hq.example.com/",
+            GmailMcpOverrides::default(),
+        );
+
+        assert_eq!(config.client_id, "client-id");
+        assert_eq!(config.client_secret, "client-secret");
+        assert_eq!(
+            config.redirect_uri,
+            "https://hq.example.com/oauth/gmail/callback"
+        );
+        assert_eq!(config.url, "https://gmailmcp.googleapis.com/mcp/v1");
+    }
+
+    #[test]
+    fn gmail_mcp_overrides_take_precedence() {
+        let config = gmail_mcp_config(
+            "client-id".to_string(),
+            "client-secret".to_string(),
+            "https://hq.example.com",
+            GmailMcpOverrides {
+                client_id: Some("mcp-client".to_string()),
+                client_secret: Some("mcp-secret".to_string()),
+                redirect_uri: Some("https://other.example.com/callback".to_string()),
+                url: Some("https://mcp.example.com/v1".to_string()),
+            },
+        );
+
+        assert_eq!(config.client_id, "mcp-client");
+        assert_eq!(config.client_secret, "mcp-secret");
+        assert_eq!(config.redirect_uri, "https://other.example.com/callback");
+        assert_eq!(config.url, "https://mcp.example.com/v1");
+    }
 }

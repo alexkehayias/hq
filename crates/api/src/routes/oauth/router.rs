@@ -31,13 +31,6 @@ async fn gmail_oauth_start(State(state): State<SharedState>) -> Response {
         let shared = state.read().expect("Unable to read share state");
         shared.config.gmail_mcp.clone()
     };
-    let Some(mcp) = mcp else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Gmail MCP is not configured",
-        )
-            .into_response();
-    };
 
     let url = authorization_url(&mcp.client_id, &mcp.redirect_uri, GMAIL_MCP_SCOPES);
     Redirect::temporary(&url).into_response()
@@ -51,13 +44,6 @@ async fn gmail_oauth_callback(
     let (db, mcp) = {
         let shared = state.read().expect("Unable to read share state");
         (shared.db.clone(), shared.config.gmail_mcp.clone())
-    };
-    let Some(mcp) = mcp else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Gmail MCP is not configured",
-        )
-            .into_response();
     };
 
     if let Some(error) = params.error {

@@ -18,9 +18,6 @@ pub use mermaid::MermaidTool;
 pub mod calendar;
 pub use calendar::CalendarTool;
 
-pub mod email;
-pub use email::{EmailSearchTool, EmailUnreadTool};
-
 pub mod website_view;
 pub use website_view::WebsiteViewTool;
 

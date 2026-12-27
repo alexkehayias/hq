@@ -74,12 +74,12 @@ pub async fn test_app() -> Router {
         note_search_api_url: String::from("http://localhost:2222"),
         gmail_api_client_id: String::from("test_client_id"),
         gmail_api_client_secret: String::from("test_client_secret"),
-        gmail_mcp: Some(GmailMcpConfig {
+        gmail_mcp: GmailMcpConfig {
             client_id: String::from("test_mcp_client_id"),
             client_secret: String::from("test_mcp_client_secret"),
             redirect_uri: String::from("https://example.com/oauth/gmail/callback"),
             url: String::from("https://gmailmcp.googleapis.com/mcp/v1"),
-        }),
+        },
         google_search_api_key: String::from("test_google_search_key"),
         google_search_cx_id: String::from("test_cx_id"),
         openai_model: String::from("gpt-4o"),
@@ -169,12 +169,12 @@ pub async fn test_app_with_state() -> (Router, AppState) {
         note_search_api_url: String::from("http://localhost:2222"),
         gmail_api_client_id: String::from("test_client_id"),
         gmail_api_client_secret: String::from("test_client_secret"),
-        gmail_mcp: Some(GmailMcpConfig {
+        gmail_mcp: GmailMcpConfig {
             client_id: String::from("test_mcp_client_id"),
             client_secret: String::from("test_mcp_client_secret"),
             redirect_uri: String::from("https://example.com/oauth/gmail/callback"),
             url: String::from("https://gmailmcp.googleapis.com/mcp/v1"),
-        }),
+        },
         google_search_api_key: String::from("test_google_search_key"),
         google_search_cx_id: String::from("test_cx_id"),
         openai_model: String::from("gpt-4o"),
@@ -268,12 +268,12 @@ pub async fn test_app_with_skills() -> Router {
         note_search_api_url: String::from("http://localhost:2222"),
         gmail_api_client_id: String::from("test_client_id"),
         gmail_api_client_secret: String::from("test_client_secret"),
-        gmail_mcp: Some(GmailMcpConfig {
+        gmail_mcp: GmailMcpConfig {
             client_id: String::from("test_mcp_client_id"),
             client_secret: String::from("test_mcp_client_secret"),
             redirect_uri: String::from("https://example.com/oauth/gmail/callback"),
             url: String::from("https://gmailmcp.googleapis.com/mcp/v1"),
-        }),
+        },
         google_search_api_key: String::from("test_google_search_key"),
         google_search_cx_id: String::from("test_cx_id"),
         openai_model: String::from("gpt-4o"),

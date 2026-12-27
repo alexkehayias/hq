@@ -210,8 +210,6 @@ fn external_content_tools() -> Vec<String> {
 /// `gmail` server name by [`crate::mcp::McpTool`].
 fn untrusted_email_tools() -> Vec<String> {
     [
-        "get_unread_emails",
-        "search_emails",
         "gmail_search_threads",
         "gmail_get_thread",
         "gmail_get_message",
@@ -678,10 +676,10 @@ mod tests {
         }
     }
 
-    fn search_emails_call(id: &str) -> FunctionCall {
+    fn gmail_search_threads_call(id: &str) -> FunctionCall {
         FunctionCall {
             function: crate::openai::FunctionCallFn {
-                name: "search_emails".into(),
+                name: "gmail_search_threads".into(),
                 arguments: r#"{"query":"test"}"#.into(),
             },
             id: id.into(),
@@ -723,11 +721,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_security_rejects_view_website_after_search_emails() {
+    async fn test_security_rejects_view_website_after_gmail_search() {
         let mw = ToolSecurityMiddleware::default();
         let transcript = vec![
             Message::new(Role::User, "check my email"),
-            Message::new_tool_call_request(vec![search_emails_call("call_1")]),
+            Message::new_tool_call_request(vec![gmail_search_threads_call("call_1")]),
             Message::new_tool_call_response("email result", "call_1"),
             Message::new_tool_call_request(vec![view_website_call("call_2")]),
         ];
@@ -774,12 +772,12 @@ mod tests {
     #[tokio::test]
     async fn test_security_concurrent_batch_does_not_trigger() {
         let mw = ToolSecurityMiddleware::default();
-        // search_emails and view_website in the same pending batch —
+        // gmail_search_threads and view_website in the same pending batch —
         // email hasn't been "used" yet, so view_website should pass.
         let transcript = vec![
             Message::new(Role::User, "do both at once"),
             Message::new_tool_call_request(vec![
-                search_emails_call("call_1"),
+                gmail_search_threads_call("call_1"),
                 view_website_call("call_2"),
             ]),
         ];
@@ -797,7 +795,7 @@ mod tests {
         // unrelated tool. Only the matching call should be rejected.
         let transcript = vec![
             Message::new(Role::User, "go"),
-            Message::new_tool_call_request(vec![search_emails_call("call_1")]),
+            Message::new_tool_call_request(vec![gmail_search_threads_call("call_1")]),
             Message::new_tool_call_response("email result", "call_1"),
             Message::new_tool_call_request(vec![
                 view_website_call("call_2"),
@@ -897,8 +895,8 @@ mod tests {
     #[tokio::test]
     async fn test_security_rejects_persistent_actions_after_gmail_mcp_read() {
         let mw = ToolSecurityMiddleware::default();
-        // A Gmail MCP read returns untrusted email content just like the
-        // native email tools, so it must guard persistent actions too.
+        // A Gmail MCP read returns untrusted email content, so it must guard
+        // persistent actions too.
         let transcript = vec![
             Message::new(Role::User, "read my inbox"),
             Message::new_tool_call_request(vec![FunctionCall {
@@ -987,8 +985,8 @@ mod tests {
             Message::new(Role::User, "check inbox"),
             Message::new_tool_call_request(vec![FunctionCall {
                 function: crate::openai::FunctionCallFn {
-                    name: "get_unread_emails".into(),
-                    arguments: r#"{}"#.into(),
+                    name: "gmail_get_message".into(),
+                    arguments: r#"{"message_id":"1"}"#.into(),
                 },
                 id: "call_1".into(),
                 r#type: "function".into(),
@@ -1286,7 +1284,7 @@ mod tests {
         let mw = InvisibleCharFilter;
         // Mirrors a newsletter whose URLs picked up raw control bytes from a
         // decoding bug. The mail must still reach the model.
-        let calls = vec![tool_call("get_unread_emails", "call_1")];
+        let calls = vec![tool_call("gmail_get_message", "call_1")];
         let body = "## Money Stuff\n\nRead <https://x.test/?cmpid\u{001D}D102926>";
         let results = vec![Message::new_tool_call_response(body, "call_1")];
         let action = mw.after_tool_calls(&calls, &results).await;

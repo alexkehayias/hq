@@ -1,4 +1,4 @@
-//! OAuth 2.0 token exchange & refresh for Gmail API
+//! OAuth 2.0 token exchange & refresh for Google APIs
 
 use anyhow::{Error, Result};
 use reqwest::Client;
@@ -229,18 +229,6 @@ pub async fn fetch_user_email(access_token: &str) -> Result<String, Error> {
         .filter(|email| !email.trim().is_empty())
         .ok_or_else(|| anyhow::anyhow!("Userinfo response did not include an email address"))?;
     Ok(email)
-}
-
-pub async fn find_all_gmail_auth_emails(db: &Connection) -> Result<Vec<String>, Error> {
-    let auths = db.call(|conn| {
-        let result: Vec<String> = conn
-            .prepare("SELECT id FROM auth WHERE service = 'gmail'")?
-            .query_map([], |row| row.get(0))?
-            .filter_map(Result::ok)
-            .collect();
-        Ok::<_, rusqlite::Error>(result)
-    });
-    Ok(auths.await?)
 }
 
 #[cfg(test)]

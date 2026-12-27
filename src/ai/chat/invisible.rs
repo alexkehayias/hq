@@ -392,9 +392,8 @@ mod tests {
 
     #[test]
     fn control_chars_in_urls_are_stripped() {
-        // Mirrors the decoding artifacts described in
-        // `gmail::decode_quoted_printable_safely`: `=1D` and `=16` in a URL
-        // query string becoming raw control bytes.
+        // Mirrors decoding artifacts where quoted-printable sequences such as
+        // `=1D` and `=16` in a URL query string become raw control bytes.
         let input = "Read <https://x.test/a?cmpid\u{001D}D102926&utm_content\u{0016}55>";
         let out = assert_cleaned(input);
         assert!(!out.chars().any(char::is_control));

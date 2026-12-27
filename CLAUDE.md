@@ -215,7 +215,7 @@ latest schema.
 
 ### AI (`src/ai/`)
 - `chat/core.rs` - chat session management, message handling
-- `tools/` - AI-callable tools (bash, calendar, email, memory, note_search, tasks, web_search)
+- `tools/` - AI-callable tools (bash, calendar, memory, note_search, tasks, web_search)
 - `skills/` - dynamically loaded skill system
 
 ### MCP (`src/mcp/`)
@@ -223,16 +223,19 @@ latest schema.
   lazily connected `McpManager` cached in `AppState`
 - `tool.rs` - `McpTool`, which adapts an MCP tool definition to an OpenAI
   function tool (server-prefixed names, raw JSON Schema parameters)
-- The Google Workspace Gmail MCP server is optional. It is enabled only when
-  all of `HQ_GMAIL_MCP_CLIENT_ID`, `HQ_GMAIL_MCP_CLIENT_SECRET`,
-  `HQ_GMAIL_MCP_REDIRECT_URI`, and `HQ_GMAIL_MCP_URL` are set; otherwise the
-  server runs without Gmail MCP tools and the OAuth routes return 503.
-  `HQ_GMAIL_MCP_REDIRECT_URI` must match the callback URL registered in the
-  Google Cloud project. Visit `GET /oauth/gmail` to start authorization; the
-  callback derives the account email from the `email` scope and stores the
-  refresh token separately from the Gmail API token. The OAuth client must
-  have **Use this client for an AI-powered agent** enabled and the
-  `gmailmcp.googleapis.com` service enabled in the Google Cloud project.
+- The Google Workspace Gmail MCP server is enabled by default. It reuses the
+  Gmail OAuth credentials (`HQ_GMAIL_CLIENT_ID` / `HQ_GMAIL_CLIENT_SECRET`),
+  which are also used for Google Calendar. `HQ_GMAIL_MCP_CLIENT_ID` and
+  `HQ_GMAIL_MCP_CLIENT_SECRET` optionally override the OAuth client,
+  `HQ_GMAIL_MCP_REDIRECT_URI` overrides the callback URL (default:
+  `{HQ_NOTE_SEARCH_API_URL}/oauth/gmail/callback`), and `HQ_GMAIL_MCP_URL`
+  overrides the MCP endpoint (default:
+  `https://gmailmcp.googleapis.com/mcp/v1`). Visit `GET /oauth/gmail` to start
+  authorization; the callback derives the account email from the `email` scope
+  and stores the refresh token separately from the calendar token. The OAuth
+  client must have **Use this client for an AI-powered agent** enabled and the
+  `gmailmcp.googleapis.com` service enabled in the Google Cloud project, and
+  the redirect URI must be registered in the project.
 - MCP tools are appended to the chat tool list on demand; an unreachable
   server logs an error and the turn continues without its tools.
 
@@ -240,7 +243,6 @@ latest schema.
 Routes built with Axum:
 - `/api/chat` - chat sessions and streaming completions
 - `/api/notes` - note CRUD and search
-- `/api/email` - Gmail integration
 - `/api/calendar` - Google Calendar access
 - `/api/kv` - key-value store
 - `/api/push` - web push notification subscriptions
@@ -312,10 +314,10 @@ Subcommands via clap: `init`, `migrate`, `serve`, `index`, `rebuild`, `query`, `
 | `HQ_LOCAL_LLM_MODEL` | Model name (default: gpt-4.1-mini) |
 | `HQ_LOCAL_DECISION_MODEL` | Decisions API model (default: `HQ_LOCAL_LLM_MODEL`) |
 | `HQ_NOTES_REPO_URL` | Git repo URL for notes |
-| `HQ_GMAIL_CLIENT_ID/SECRET` | Gmail API OAuth credentials |
-| `HQ_GMAIL_MCP_CLIENT_ID/SECRET` | Gmail MCP app OAuth credentials (optional; all MCP vars required to enable) |
-| `HQ_GMAIL_MCP_REDIRECT_URI` | Gmail MCP OAuth callback URL (optional; all MCP vars required to enable) |
-| `HQ_GMAIL_MCP_URL` | Gmail MCP endpoint (optional; all MCP vars required to enable) |
+| `HQ_GMAIL_CLIENT_ID/SECRET` | Google OAuth credentials (calendar and Gmail MCP) |
+| `HQ_GMAIL_MCP_CLIENT_ID/SECRET` | Optional override for the Gmail MCP OAuth client |
+| `HQ_GMAIL_MCP_REDIRECT_URI` | Optional override for the Gmail MCP OAuth callback URL |
+| `HQ_GMAIL_MCP_URL` | Optional override for the Gmail MCP endpoint |
 | `HQ_VAPID_KEY_PATH` | Web push notification keys |
 | `HQ_S3_BUCKET` | S3 bucket for snapshot backups (`hq backup snapshot`) |
 | `HQ_S3_ACCESS_KEY_ID` / `HQ_S3_SECRET_ACCESS_KEY` | S3 credentials |

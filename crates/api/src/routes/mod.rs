@@ -3,7 +3,6 @@
 pub mod calendar;
 pub mod channels;
 pub mod chat;
-pub mod email;
 pub mod files;
 mod kv;
 pub mod loops;
@@ -35,8 +34,6 @@ pub fn router() -> Router<SharedState> {
         .nest("/notes/search", kv::router())
         // Push notification routes
         .nest("/push", push::router())
-        // Email routes
-        .nest("/email", email::router())
         // Calendar routes
         .nest("/calendar", calendar::router())
         // Web search routes

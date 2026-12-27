@@ -9,10 +9,9 @@ use crate::openai::{BoxedToolCall, ToolCall};
 
 use super::{
     BashTool, CalendarTool, CodeModeTool, CreateChannelTool, CreateLoopTool, DateTimeTool,
-    DecisionTool, DeleteLoopTool, EmailSearchTool, EmailUnreadTool, EmitChannelTool, ListLoopsTool,
-    ListSkillsTool, LoadSkillTool, MermaidTool, NotifyTool, PythonTool, ReadSkillFileTool,
-    SaveSkillTool, SearchSkillsTool, SearchTool, SubagentTool, WebSearchTool, WebsiteViewTool,
-    WorkOnSkillTool,
+    DecisionTool, DeleteLoopTool, EmitChannelTool, ListLoopsTool, ListSkillsTool, LoadSkillTool,
+    MermaidTool, NotifyTool, PythonTool, ReadSkillFileTool, SaveSkillTool, SearchSkillsTool,
+    SearchTool, SubagentTool, WebSearchTool, WebsiteViewTool, WorkOnSkillTool,
 };
 
 /// Shared dependencies needed to construct tools by name.
@@ -95,8 +94,6 @@ impl ToolRegistry {
         registry.register::<SearchTool>();
         registry.register::<MermaidTool>();
         registry.register::<WebSearchTool>();
-        registry.register::<EmailUnreadTool>();
-        registry.register::<EmailSearchTool>();
         registry.register::<SubagentTool>();
         registry.register::<CreateLoopTool>();
         registry.register::<ListLoopsTool>();

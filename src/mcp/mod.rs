@@ -224,8 +224,7 @@ fn format_tool_result(result: CallToolResult) -> String {
 /// refreshed periodically because the Gmail access token embedded in the
 /// transport header expires.
 pub struct McpManager {
-    /// `None` when the Gmail MCP env vars are not all configured.
-    server: Option<GmailMcpServer>,
+    server: GmailMcpServer,
     db: Connection,
     cache: Mutex<CacheState>,
 }
@@ -258,11 +257,12 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 impl McpManager {
     /// Build the manager from application configuration.
     pub fn from_config(db: Connection, config: &AppConfig) -> Self {
-        let server = config.gmail_mcp.as_ref().map(|mcp| GmailMcpServer {
+        let mcp = &config.gmail_mcp;
+        let server = GmailMcpServer {
             url: mcp.url.clone(),
             client_id: mcp.client_id.clone(),
             client_secret: mcp.client_secret.clone(),
-        });
+        };
 
         Self {
             server,
@@ -273,14 +273,9 @@ impl McpManager {
 
     /// Resolve the Gmail MCP tools.
     ///
-    /// Returns no tools when the MCP server is not configured. A failed
-    /// connection is logged and yields no tools so a transient MCP failure
-    /// never breaks a chat turn.
+    /// A failed connection is logged and yields no tools so a transient MCP
+    /// failure never breaks a chat turn.
     pub async fn tools(&self) -> Vec<BoxedToolCall> {
-        if self.server.is_none() {
-            return Vec::new();
-        }
-
         let (client, definitions) = match self.tools_for().await {
             Ok(tools) => tools,
             Err(error) => {
@@ -301,9 +296,7 @@ impl McpManager {
     /// The cached client and tool definitions, connecting and listing tools if
     /// the cache is empty or stale.
     async fn tools_for(&self) -> Result<(McpClient, Vec<McpToolDefinition>)> {
-        let Some(server) = self.server.as_ref() else {
-            bail!("Gmail MCP is not configured");
-        };
+        let server = &self.server;
 
         {
             let cache = self.cache.lock().await;
