@@ -28,11 +28,9 @@ pub async fn run(command: WebCommand) -> Result<()> {
         WebCommand::Fetch { url } => fetch::run(url).await,
         WebCommand::Search { query, limit } => {
             let query = query.join(" ");
-            let api_key = env::var("HQ_GOOGLE_SEARCH_API_KEY")
-                .map_err(|_| anyhow::anyhow!("HQ_GOOGLE_SEARCH_API_KEY is not set"))?;
-            let cx_id = env::var("HQ_GOOGLE_SEARCH_CX_ID")
-                .map_err(|_| anyhow::anyhow!("HQ_GOOGLE_SEARCH_CX_ID is not set"))?;
-            search::run(api_key, cx_id, query, limit).await
+            let api_key = env::var("HQ_KAGI_API_KEY")
+                .map_err(|_| anyhow::anyhow!("HQ_KAGI_API_KEY is not set"))?;
+            search::run(api_key, query, limit).await
         }
     }
 }

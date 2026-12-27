@@ -297,7 +297,7 @@ Periodic jobs spawned on server start using Tokio tasks:
 ### External Integrations (`src/google/`)
 - Gmail API via OAuth2
 - Google Calendar API
-- Custom search API for web search
+- Kagi Search API for web search (`src/kagi/`)
 
 ### CLI (`crates/cli/src/`)
 Subcommands via clap: `init`, `migrate`, `serve`, `index`, `rebuild`, `query`, `chat`, `auth`, `job`, `backup`
@@ -316,6 +316,7 @@ Subcommands via clap: `init`, `migrate`, `serve`, `index`, `rebuild`, `query`, `
 | `HQ_GMAIL_MCP_CLIENT_ID/SECRET` | Gmail MCP app OAuth credentials (optional; all MCP vars required to enable) |
 | `HQ_GMAIL_MCP_REDIRECT_URI` | Gmail MCP OAuth callback URL (optional; all MCP vars required to enable) |
 | `HQ_GMAIL_MCP_URL` | Gmail MCP endpoint (optional; all MCP vars required to enable) |
+| `HQ_KAGI_API_KEY` | API key for Kagi web search |
 | `HQ_VAPID_KEY_PATH` | Web push notification keys |
 | `HQ_S3_BUCKET` | S3 bucket for snapshot backups (`hq backup snapshot`) |
 | `HQ_S3_ACCESS_KEY_ID` / `HQ_S3_SECRET_ACCESS_KEY` | S3 credentials |
