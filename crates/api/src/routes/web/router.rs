@@ -9,7 +9,7 @@ use super::public;
 use crate::routes::web::public::{WebSearchResponse, WebSearchResult};
 use crate::state::AppState;
 use hq::core::AppConfig;
-use hq::google::custom_search::search_google;
+use hq::kagi::search::search_kagi;
 
 type SharedState = Arc<RwLock<AppState>>;
 
@@ -17,23 +17,19 @@ async fn web_search(
     State(state): State<SharedState>,
     Query(params): Query<public::WebSearchParams>,
 ) -> Result<Json<WebSearchResponse>, crate::public::ApiError> {
-    let (api_key, cx_id) = {
+    let api_key = {
         let shared_state = state.read().expect("Unable to read share state");
-        let AppConfig {
-            google_search_api_key,
-            google_search_cx_id,
-            ..
-        } = &shared_state.config;
-        (google_search_api_key.clone(), google_search_cx_id.clone())
+        let AppConfig { kagi_api_key, .. } = &shared_state.config;
+        kagi_api_key.clone()
     };
 
-    let items = search_google(&params.query, &api_key, &cx_id, Some(params.limit), None).await?;
+    let items = search_kagi(&params.query, &api_key, Some(params.limit as u32), None).await?;
 
     let results: Vec<WebSearchResult> = items
         .into_iter()
         .map(|item| WebSearchResult {
             title: item.title,
-            link: item.link,
+            link: item.url,
             snippet: item.snippet,
         })
         .collect();

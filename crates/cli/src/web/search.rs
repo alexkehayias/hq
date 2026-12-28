@@ -1,14 +1,14 @@
 use anyhow::Result;
 
-use hq::google::custom_search::search_google;
+use hq::kagi::search::search_kagi;
 
 /// Search the web and print results.
-pub async fn run(api_key: String, cx_id: String, query: String, limit: u32) -> Result<()> {
-    let results = search_google(&query, &api_key, &cx_id, Some(limit as u8), None).await?;
+pub async fn run(api_key: String, query: String, limit: u32) -> Result<()> {
+    let results = search_kagi(&query, &api_key, Some(limit), None).await?;
 
     for result in &results {
         println!("# {}", result.title);
-        println!("{}", result.link);
+        println!("{}", result.url);
         if !result.snippet.is_empty() {
             println!("{}", result.snippet);
         }

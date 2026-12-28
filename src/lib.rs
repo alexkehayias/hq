@@ -6,6 +6,7 @@ pub mod core;
 pub mod eval;
 pub mod google;
 pub mod jobs;
+pub mod kagi;
 pub mod loops;
 pub mod mcp;
 pub mod notify;

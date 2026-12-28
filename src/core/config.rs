@@ -54,8 +54,7 @@ pub struct AppConfig {
     pub gmail_api_client_secret: String,
     /// Gmail MCP configuration. `None` disables the Gmail MCP server.
     pub gmail_mcp: Option<GmailMcpConfig>,
-    pub google_search_api_key: String,
-    pub google_search_cx_id: String,
+    pub kagi_api_key: String,
     pub openai_model: String,
     pub openai_decision_model: String,
     pub openai_api_hostname: String,
@@ -140,10 +139,8 @@ impl Default for AppConfig {
             env::var("HQ_LOCAL_DECISION_MODEL").unwrap_or_else(|_| openai_model.clone());
         let system_message = env::var("HQ_SYSTEM_MESSAGE")
             .unwrap_or_else(|_| "You are a helpful assistant.".to_string());
-        let google_search_api_key = std::env::var("HQ_GOOGLE_SEARCH_API_KEY")
-            .expect("Missing env var HQ_GOOGLE_SEARCH_API_KEY");
-        let google_search_cx_id = std::env::var("HQ_GOOGLE_SEARCH_CX_ID")
-            .expect("Missing env var HQ_GOOGLE_SEARCH_CX_ID");
+        let kagi_api_key =
+            std::env::var("HQ_KAGI_API_KEY").expect("Missing env var HQ_KAGI_API_KEY");
         let backup_s3 = backup_s3_from_env();
 
         Self {
@@ -158,8 +155,7 @@ impl Default for AppConfig {
             gmail_api_client_id,
             gmail_api_client_secret,
             gmail_mcp,
-            google_search_api_key,
-            google_search_cx_id,
+            kagi_api_key,
             openai_api_hostname,
             openai_api_key,
             openai_model,

@@ -106,7 +106,7 @@ docker run -p 2222:2222 -d hq:latest
 - `HQ_GMAIL_MCP_URL` for the Gmail MCP server (optional)
 - `HQ_GMAIL_MCP_REDIRECT_URI` for the Gmail MCP OAuth callback URL (optional)
   Gmail MCP is enabled only when all four `HQ_GMAIL_MCP_*` variables are set.
-- `HQ_GOOGLE_SEARCH_API_KEY` and `HQ_GOOGLE_SEARCH_CX_ID` for the Google search API
+- `HQ_KAGI_API_KEY` for the Kagi search API
 - `HQ_LOCAL_LLM_HOST` for the OpenAI API hostname (defaults to "https://api.openai.com" if not set)
 - `HQ_CALENDAR_EMAIL` to us for meeting prep
 - `HQ_LOCAL_LLM_MODEL` for the OpenAI model to use (defaults to "gpt-4.1-mini" if not set)

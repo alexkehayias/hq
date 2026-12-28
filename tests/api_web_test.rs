@@ -13,13 +13,13 @@ mod tests {
 
     use crate::test_utils::{body_to_string, test_app};
 
-    /// Tests web search returns 500 when Google API is not configured
+    /// Tests web search returns 500 when Kagi API is not configured
     #[tokio::test]
     #[serial]
     async fn it_returns_500_for_unconfigured_api() {
         let app = test_app().await;
 
-        // The test app uses fake/unconfigured Google API keys
+        // The test app uses a fake/unconfigured Kagi API key
         let response = app
             .oneshot(
                 Request::builder()
@@ -30,7 +30,7 @@ mod tests {
             .await
             .unwrap();
 
-        // Should return 500 because Google API key is not configured in test app
+        // Should return 500 because Kagi API key is not configured in test app
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
@@ -71,7 +71,7 @@ mod tests {
             .await
             .unwrap();
 
-        // Returns 500 because Google API key is fake, but limit param is accepted
+        // Returns 500 because Kagi API key is fake, but limit param is accepted
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
@@ -114,7 +114,7 @@ mod tests {
             .await
             .unwrap();
 
-        // Empty string might be accepted but then fail on Google API call
+        // Empty string might be accepted but then fail on the Kagi API call
         let status = response.status();
         // Could be 400 (validation) or 500 (API failure)
         assert!(status == StatusCode::BAD_REQUEST || status == StatusCode::INTERNAL_SERVER_ERROR);
