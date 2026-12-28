@@ -31,7 +31,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use rmcp::RoleClient;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ClientCapabilities, ClientConfig,
-    ContentBlock, Implementation,
+    ContentBlock, Implementation, ProtocolVersion,
 };
 use rmcp::service::{RunningService, ServiceExt};
 use rmcp::transport::StreamableHttpClientTransport;
@@ -101,10 +101,16 @@ impl McpClient {
     /// Connect and initialize an MCP server.
     pub async fn connect(server: impl Into<String>, transport: McpTransport) -> Result<Self> {
         let server = server.into();
+        // `ClientConfig::new` defaults to `ProtocolVersion::LATEST`, which is
+        // past `NO_INITIALIZE` and has no `initialize` handshake. `serve`
+        // uses the legacy `initialize` handshake, so pin the newest version
+        // that still has one; servers such as Google's Gmail MCP reject
+        // `initialize` naming a newer version with -32601 Method not supported.
         let client_info = ClientConfig::new(
             ClientCapabilities::default(),
             Implementation::new("hq", env!("CARGO_PKG_VERSION")),
-        );
+        )
+        .with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE);
 
         let McpTransport::StreamableHttp { url, auth_token } = transport;
         let mut config = StreamableHttpClientTransportConfig::with_uri(url.clone());
