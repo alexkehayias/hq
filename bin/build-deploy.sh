@@ -41,22 +41,45 @@ FROM docker:latest
 COPY --from=docker/buildx-bin /buildx /usr/libexec/docker/cli-plugins/docker-buildx
 EOF
 
-# 3. Build the Docker image for linux/amd64 via BuildKit (cross-compiles hq).
+# 3. Use a dedicated buildx builder so the build cache is scoped to this
+#    project: its cache lives in the builder's own volume, so pruning it never
+#    touches other projects' cache. The buildx CLI runs in a container, so its
+#    builder definitions are kept in a named volume that survives between runs.
+BUILDER_NAME="hq"
+BUILDX_STATE_VOLUME="hq-buildx-state"
+buildx() {
+    docker run --rm \
+        -v /var/run/docker.sock:/var/run/docker.sock \
+        -v "${BUILDX_STATE_VOLUME}":/root/.docker/buildx \
+        -v "${REPO_ROOT}":/workspace \
+        -w /workspace \
+        hq-buildx:local \
+        docker buildx "$@"
+}
+
+echo "==> Preparing buildx builder..."
+if ! buildx inspect --bootstrap "${BUILDER_NAME}" >/dev/null 2>&1; then
+    buildx create --name "${BUILDER_NAME}" --driver docker-container --use --bootstrap
+fi
+
+# 4. Prune old build cache so repeated deploys don't fill Colima's data disk.
+#    --max-used-space keeps the most recently used entries (the dependency
+#    layer is touched on every build) and evicts stale generations left behind
+#    when inputs change.
+echo "==> Pruning old build cache..."
+buildx prune --builder "${BUILDER_NAME}" -f --max-used-space 20GB
+
+# 5. Build the Docker image for linux/amd64 via BuildKit (cross-compiles hq).
 #    --load makes the amd64 image available to the host daemon (shared socket)
 #    so it can be streamed to Dokku in the next step.
 echo "==> Building Docker image for linux/amd64..."
-docker run --rm \
-    -v /var/run/docker.sock:/var/run/docker.sock \
-    -v "${REPO_ROOT}":/workspace \
-    -w /workspace \
-    hq-buildx:local \
-    docker buildx build --load --no-cache-filter runner -t "${IMAGE_NAME}" -t "hq:latest" .
+buildx build --builder "${BUILDER_NAME}" --load --no-cache-filter runner -t "${IMAGE_NAME}" -t "hq:latest" .
 
-# 4. Stream the image to Dokku via SSH
+# 6. Stream the image to Dokku via SSH
 echo "==> Streaming image to Dokku..."
 docker image save "${IMAGE_NAME}" | ssh "${HQ_DOKKU_REMOTE}" git:load-image "${HQ_DOKKU_APP}" "${IMAGE_NAME}"
 
-# 5. Cleanup
+# 7. Cleanup
 echo "==> Cleaning up..."
 docker rmi "${IMAGE_NAME}" 2>/dev/null || true
 
