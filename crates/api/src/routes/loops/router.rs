@@ -115,6 +115,7 @@ async fn update_loop(
             storage_path: storage_path.clone(),
             index_path: index_path.clone(),
             vapid_key_path: vapid_key_path.clone(),
+            mcp: Some(state.mcp.clone()),
         };
         (state.db.clone(), config)
     };

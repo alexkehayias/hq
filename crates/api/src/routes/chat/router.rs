@@ -334,6 +334,7 @@ async fn chat_handler(
             storage_path: storage_path.clone(),
             index_path: index_path.clone(),
             vapid_key_path: vapid_key_path.clone(),
+            mcp: Some(shared_state.mcp.clone()),
         };
 
         // Push notifications are opened outside the app, so the link needs a
@@ -351,6 +352,7 @@ async fn chat_handler(
             session_id: workspace_id.clone(),
             notification_url: Some(notification_url.clone()),
             skill_registry: Some(shared_state.skill_registry.clone()),
+            mcp: Some(shared_state.mcp.clone()),
             api_hostname: openai_api_hostname.clone(),
             api_key: openai_api_key.clone(),
             model: openai_model.clone(),

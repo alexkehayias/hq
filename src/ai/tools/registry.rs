@@ -5,6 +5,7 @@ use anyhow::{Result, anyhow};
 use tokio_rusqlite::Connection;
 
 use crate::ai::skills::SkillRegistry;
+use crate::mcp::McpManager;
 use crate::openai::{BoxedToolCall, ToolCall};
 
 use super::{
@@ -26,6 +27,10 @@ pub struct ToolConfig {
     pub session_id: String,
     pub notification_url: Option<String>,
     pub skill_registry: Option<Arc<RwLock<SkillRegistry>>>,
+    /// MCP servers whose tools are offered to the agent. Loops use this to
+    /// resolve configured MCP tool names; tools that don't need it leave it
+    /// `None`.
+    pub mcp: Option<Arc<McpManager>>,
     pub api_hostname: String,
     pub api_key: String,
     pub model: String,
@@ -140,6 +145,11 @@ impl ToolRegistry {
         names.iter().map(|n| self.from_str(n)).collect()
     }
 
+    /// Whether a tool with this name is registered.
+    pub fn contains(&self, name: &str) -> bool {
+        self.constructors.contains_key(name)
+    }
+
     /// Sorted tool names, for help / error messages.
     pub fn available_names(&self) -> Vec<String> {
         let mut names: Vec<String> = self.constructors.keys().cloned().collect();
@@ -172,6 +182,7 @@ mod tests {
             session_id: "test-session".to_string(),
             notification_url: None,
             skill_registry: None,
+            mcp: None,
             api_hostname: "https://api.openai.com".to_string(),
             api_key: "test-key".to_string(),
             model: "gpt-4".to_string(),
@@ -195,6 +206,8 @@ mod tests {
             registry.from_str("render_mermaid").unwrap().function_name(),
             "render_mermaid"
         );
+        assert!(registry.contains("bash"));
+        assert!(!registry.contains("gmail_search_threads"));
     }
 
     #[tokio::test]

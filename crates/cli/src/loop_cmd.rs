@@ -161,6 +161,7 @@ pub async fn run(db: Connection, config: LoopConfig<'_>) -> Result<()> {
         session_id: session_id.clone(),
         notification_url: None,
         skill_registry: None,
+        mcp: None,
         api_hostname: api_hostname.to_string(),
         api_key: api_key.to_string(),
         model: model.to_string(),
