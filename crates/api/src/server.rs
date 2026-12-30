@@ -68,6 +68,7 @@ pub async fn serve(host: String, port: String, config: AppConfig) {
         .await
         .expect("Failed to create skill registry");
     let app_state = AppState::new(db.clone(), config.clone(), skill_registry);
+    let mcp = app_state.mcp.clone();
     let shared_state = Arc::new(RwLock::new(app_state));
     let app = app(Arc::clone(&shared_state));
 
@@ -106,6 +107,7 @@ pub async fn serve(host: String, port: String, config: AppConfig) {
         storage_path: config.storage_path.clone(),
         index_path: config.index_path.clone(),
         vapid_key_path: config.vapid_key_path.clone(),
+        mcp: Some(mcp),
     };
     if let Err(e) = loops::respawn_all(loop_config).await {
         tracing::warn!("failed to respawn channel loops: {}", e);

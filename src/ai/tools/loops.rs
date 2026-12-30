@@ -28,6 +28,7 @@ fn loop_supervisor_config(conf: &ToolConfig) -> LoopSupervisorConfig {
         storage_path: conf.storage_path.clone(),
         index_path: conf.index_path.clone(),
         vapid_key_path: conf.vapid_key_path.clone(),
+        mcp: conf.mcp.clone(),
     }
 }
 
@@ -394,6 +395,7 @@ mod tests {
             storage_path,
             index_path,
             vapid_key_path: dir.path().join("vapid").to_str().unwrap().to_string(),
+            mcp: None,
         };
         (dir, config)
     }

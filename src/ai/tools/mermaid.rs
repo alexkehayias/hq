@@ -226,6 +226,7 @@ mod tests {
             session_id: String::from("../escape"),
             notification_url: None,
             skill_registry: None,
+            mcp: None,
             api_hostname: String::new(),
             api_key: String::new(),
             model: String::new(),

@@ -228,6 +228,7 @@ mod tests {
             session_id: "loop-workspace".to_string(),
             notification_url: notification_url.map(str::to_string),
             skill_registry: None,
+            mcp: None,
             api_hostname: "https://api.openai.com".to_string(),
             api_key: "test-key".to_string(),
             model: "gpt-4".to_string(),
