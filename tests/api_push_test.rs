@@ -9,9 +9,21 @@ mod tests {
         http::{Request, StatusCode},
     };
     use serial_test::serial;
+    use tokio_rusqlite::rusqlite;
     use tower::util::ServiceExt;
 
-    use crate::test_utils::{body_to_string, test_app};
+    use crate::test_utils::{body_to_string, test_app, test_app_with_state};
+
+    fn subscribe_request(endpoint: &str, keys: serde_json::Value) -> Request<Body> {
+        Request::builder()
+            .uri("/api/push/subscribe")
+            .method("POST")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({ "endpoint": endpoint, "keys": keys }).to_string(),
+            ))
+            .unwrap()
+    }
 
     /// Tests push subscription with valid request
     #[tokio::test]
@@ -103,60 +115,127 @@ mod tests {
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 
-    /// Tests push subscription panics for missing p256dh key (known bug)
+    /// Tests push subscription returns 400 for a missing p256dh key
     #[tokio::test]
     #[serial]
-    #[should_panic(expected = "Missing p256dh key")]
-    async fn it_panics_for_missing_p256dh() {
+    async fn it_returns_400_for_missing_p256dh() {
         let app = test_app().await;
 
-        let _response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/api/push/subscribe")
-                    .method("POST")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        serde_json::json!({
-                            "endpoint": "https://example.com/push",
-                            "keys": {
-                                "auth": "test-auth-key"
-                            }
-                        })
-                        .to_string(),
-                    ))
-                    .unwrap(),
-            )
+        let response = app
+            .oneshot(subscribe_request(
+                "https://example.com/push",
+                serde_json::json!({ "auth": "test-auth-key" }),
+            ))
             .await
             .unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
-    /// Tests push subscription panics for missing auth key (known bug)
+    /// Tests push subscription returns 400 for a missing auth key
     #[tokio::test]
     #[serial]
-    #[should_panic(expected = "Missing auth key")]
-    async fn it_panics_for_missing_auth() {
+    async fn it_returns_400_for_missing_auth() {
         let app = test_app().await;
 
-        let _response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/api/push/subscribe")
-                    .method("POST")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        serde_json::json!({
-                            "endpoint": "https://example.com/push",
-                            "keys": {
-                                "p256dh": "test-p256dh-key"
-                            }
-                        })
-                        .to_string(),
-                    ))
-                    .unwrap(),
-            )
+        let response = app
+            .oneshot(subscribe_request(
+                "https://example.com/push",
+                serde_json::json!({ "p256dh": "test-p256dh-key" }),
+            ))
             .await
             .unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// Tests push subscription rejects endpoints that could be used for SSRF
+    #[tokio::test]
+    #[serial]
+    async fn it_rejects_unsafe_endpoints() {
+        let app = test_app().await;
+        let keys = serde_json::json!({
+            "p256dh": "test-p256dh-key",
+            "auth": "test-auth-key"
+        });
+
+        for endpoint in [
+            "http://example.com/push",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://[::1]/push",
+            "https://localhost/push",
+            "https://metadata.google.internal/push",
+            "not a url",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(subscribe_request(endpoint, keys.clone()))
+                .await
+                .unwrap();
+
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "expected {endpoint} to be rejected"
+            );
+        }
+    }
+
+    /// Subscribing must not touch the vector index. This regressed once when
+    /// the handler ran `DELETE FROM vec_items` on every subscription.
+    #[tokio::test]
+    #[serial]
+    async fn it_does_not_clear_the_vector_index() {
+        let (app, state) = test_app_with_state().await;
+
+        let mut embedding = vec![0f32; 384];
+        embedding[0] = 1.0;
+        let embedding_bytes: Vec<u8> = embedding.iter().flat_map(|f| f.to_ne_bytes()).collect();
+        let db = state.db.clone();
+        db.call(move |conn| {
+            conn.execute(
+                "INSERT INTO note_meta(id, type, title, category, file_name, body) \
+                 VALUES (?, ?, ?, ?, ?, ?)",
+                rusqlite::params![
+                    "push-test-note",
+                    "task",
+                    "A task",
+                    "inbox",
+                    "notes/first.org",
+                    "body"
+                ],
+            )?;
+            conn.execute(
+                "INSERT INTO vec_items(note_meta_id, embedding) VALUES (?, ?)",
+                rusqlite::params!["push-test-note", embedding_bytes],
+            )?;
+            Ok::<_, rusqlite::Error>(())
+        })
+        .await
+        .unwrap();
+
+        let response = app
+            .oneshot(subscribe_request(
+                "https://example.com/push",
+                serde_json::json!({
+                    "p256dh": "test-p256dh-key",
+                    "auth": "test-auth-key"
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let db = state.db.clone();
+        let count = db
+            .call(|conn| {
+                let count: i64 =
+                    conn.query_row("SELECT count(*) FROM vec_items", [], |row| row.get(0))?;
+                Ok::<_, rusqlite::Error>(count)
+            })
+            .await
+            .unwrap();
+        assert_eq!(count, 1, "push subscription must not clear vec_items");
     }
 
     /// Tests send notification with valid request

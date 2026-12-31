@@ -1,3 +1,5 @@
+import { openImage } from './image-viewer.js';
+
 class MessageBubble extends HTMLElement {
   constructor() {
     super();
@@ -6,6 +8,15 @@ class MessageBubble extends HTMLElement {
     this.isToolCall = false;
     this.isLoading = false;
     this.isUserMessage = false;
+
+    // Delegated so it survives the innerHTML rewrites during streaming.
+    this.addEventListener('click', (event) => {
+      const image = event.target.closest('img');
+      const markdown = image?.closest('.markdown');
+      if (!markdown || !this.contains(markdown)) return;
+      event.preventDefault();
+      openImage(image.currentSrc || image.src, image.alt);
+    });
   }
 
   static get observedAttributes() {

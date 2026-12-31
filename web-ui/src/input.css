@@ -220,6 +220,11 @@ message-bubble[is-user-message="true"] .markdown a:hover {
   @apply text-teal-tint;
 }
 
+/* Markdown images open in the chat lightbox on click. */
+message-bubble .markdown img {
+  @apply max-w-full cursor-zoom-in rounded-lg;
+}
+
 .animate-bounce-dog1 {
   animation: bounce 1s infinite 0.2s;
 }

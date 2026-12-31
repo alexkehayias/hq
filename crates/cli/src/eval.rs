@@ -1,10 +1,12 @@
 use std::env;
+use tokio_rusqlite::Connection;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use hq::core::db::async_db;
 use hq::eval::runner;
 
 pub async fn run(
+    db: Option<Connection>,
     db_path: String,
     api_hostname: String,
     api_key: String,
@@ -29,7 +31,10 @@ pub async fn run(
     if dry_run {
         runner::run_eval_dry(&api_hostname, &api_key, &model, &file).await?;
     } else {
-        let db = async_db(&db_path).await?;
+        let db = match db {
+            Some(db) => db,
+            None => async_db(&db_path).await?,
+        };
         let run_result = runner::run_eval(&db, &api_hostname, &api_key, &model, &file).await?;
 
         runner::print_results(&db, &run_result.id).await?;

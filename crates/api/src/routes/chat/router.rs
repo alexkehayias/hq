@@ -38,9 +38,9 @@ use hq::ai::chat::{
 };
 use hq::ai::tools::{
     BashTool, CalendarTool, CodeModeTool, CreateChannelTool, CreateLoopTool, DateTimeTool,
-    DecisionTool, DeleteLoopTool, EmailSearchTool, EmailUnreadTool, EmitChannelTool, ListLoopsTool,
-    MeetingSearchTool, NoteSearchTool, NotifyTool, PythonTool, SubagentTool, TasksDueTodayTool,
-    TasksScheduledTodayTool, Tool, ToolConfig, WebSearchTool, WebsiteViewTool, run_in_sandbox,
+    DecisionTool, DeleteLoopTool, EmitChannelTool, ListLoopsTool, MermaidTool, NotifyTool,
+    PythonTool, SearchTool, SubagentTool, Tool, ToolConfig, WebSearchTool, WebsiteViewTool,
+    run_in_sandbox,
 };
 use hq::anthropic::claude::{ClaudeCodeSession, Delta, StreamEvent};
 use hq::channels::prompt::system_prompt_section;
@@ -48,8 +48,8 @@ use hq::core::AppConfig;
 use hq::loops::db::workspace_id_for_session;
 use hq::loops::supervisor::LoopSupervisorConfig;
 use hq::notify::{
-    PushNotificationPayload, broadcast_push_notification, find_all_notification_subscriptions,
-    mark_push_subscription_invalid,
+    NotificationType, PushNotificationPayload, broadcast_push_notification,
+    find_all_notification_subscriptions, mark_push_subscription_invalid,
 };
 use hq::openai::{BoxedToolCall, Message, Role};
 use hq::search::index_chat_messages;
@@ -319,15 +319,10 @@ async fn chat_handler(
     let workspace_id = workspace_id_for_session(&db, &session_id).await?;
 
     let (
-        note_search_tool,
-        meeting_search_tool,
+        search_tool,
         web_search_tool,
-        email_unread_tool,
-        email_search_tool,
         calendar_tool,
         website_view_tool,
-        tasks_due_today_tool,
-        tasks_scheduled_today_tool,
         datetime_tool,
         decision_tool,
         bash_tool,
@@ -348,6 +343,7 @@ async fn chat_handler(
         storage_path_owned,
         notification_url,
         code_mode_tool,
+        mermaid_tool,
     ) = {
         let shared_state = state.read().expect("Unable to read share state");
         let AppConfig {
@@ -370,7 +366,9 @@ async fn chat_handler(
             model: openai_model.clone(),
             decision_model: openai_decision_model.clone(),
             storage_path: storage_path.clone(),
+            index_path: index_path.clone(),
             vapid_key_path: vapid_key_path.clone(),
+            mcp: Some(shared_state.mcp.clone()),
         };
 
         // Push notifications are opened outside the app, so the link needs a
@@ -383,30 +381,28 @@ async fn chat_handler(
             db: db.clone(),
             api_base_url: note_search_api_url.clone(),
             storage_path: storage_path.clone(),
+            index_path: index_path.clone(),
             vapid_key_path: vapid_key_path.clone(),
             session_id: workspace_id.clone(),
             notification_url: Some(notification_url.clone()),
             skill_registry: Some(shared_state.skill_registry.clone()),
+            mcp: Some(shared_state.mcp.clone()),
             api_hostname: openai_api_hostname.clone(),
             api_key: openai_api_key.clone(),
             model: openai_model.clone(),
             decision_model: openai_decision_model.clone(),
         };
         let code_mode_tool = CodeModeTool::from_config(&tool_config)?;
+        let mermaid_tool = MermaidTool::from_config(&tool_config)?;
 
         (
-            NoteSearchTool::new(note_search_api_url),
-            MeetingSearchTool::new(note_search_api_url),
+            SearchTool::new(db.clone(), index_path),
             WebSearchTool::new(note_search_api_url),
-            EmailUnreadTool::new(note_search_api_url),
-            EmailSearchTool::new(note_search_api_url),
             CalendarTool::new(db.clone(), note_search_api_url),
             WebsiteViewTool::new(),
-            TasksDueTodayTool::new(note_search_api_url),
-            TasksScheduledTodayTool::new(note_search_api_url),
             DateTimeTool::new(),
             DecisionTool::new(openai_api_hostname, openai_api_key, openai_decision_model),
-            BashTool::new(storage_path, &workspace_id),
+            BashTool::new(db.clone(), storage_path, &workspace_id),
             PythonTool::new(storage_path, &workspace_id),
             NotifyTool::new(db.clone(), vapid_key_path, Some(&notification_url)),
             SubagentTool::new(openai_api_hostname, openai_api_key, openai_model),
@@ -424,19 +420,15 @@ async fn chat_handler(
             storage_path.clone(),
             notification_url.clone(),
             code_mode_tool,
+            mermaid_tool,
         )
     };
 
     let mut all_tools: Vec<BoxedToolCall> = vec![
-        Box::new(note_search_tool),
-        Box::new(meeting_search_tool),
+        Box::new(search_tool),
         Box::new(web_search_tool),
-        Box::new(email_unread_tool),
-        Box::new(email_search_tool),
         Box::new(calendar_tool),
         Box::new(website_view_tool),
-        Box::new(tasks_due_today_tool),
-        Box::new(tasks_scheduled_today_tool),
         Box::new(datetime_tool),
         Box::new(decision_tool),
         Box::new(bash_tool),
@@ -448,6 +440,7 @@ async fn chat_handler(
         Box::new(delete_loop_tool),
         Box::new(create_channel_tool),
         Box::new(emit_channel_tool),
+        Box::new(mermaid_tool),
     ];
 
     // Only images are sent to the model; the upload API already restricts
@@ -643,27 +636,27 @@ async fn chat_handler(
         (SessionMode::Chat, SlashCommand::Bash { command }) => {
             // Run a command in the bashkit sandbox and return the output
             let workspace_path = workspace_root(&storage_path_owned, &workspace_id);
-            let response = match run_in_sandbox(&storage_path_owned, &workspace_path, command).await
-            {
-                Ok(output) => {
-                    let mut parts = Vec::new();
-                    parts.push("```".to_string());
-                    parts.push(format!("$ {}\n", command));
-                    if !output.stdout.is_empty() {
-                        parts.push(output.stdout);
+            let response =
+                match run_in_sandbox(&db, &storage_path_owned, &workspace_path, command).await {
+                    Ok(output) => {
+                        let mut parts = Vec::new();
+                        parts.push("```".to_string());
+                        parts.push(format!("$ {}\n", command));
+                        if !output.stdout.is_empty() {
+                            parts.push(output.stdout);
+                        }
+                        if !output.stderr.is_empty() {
+                            parts.push(format!("stderr:\n{}", output.stderr));
+                        }
+                        parts.push(format!("---\nExit code: {}", output.exit_code));
+                        if output.truncated {
+                            parts.push("*Output was truncated due to size limits.*".to_string());
+                        }
+                        parts.push("```".to_string());
+                        parts.join("\n")
                     }
-                    if !output.stderr.is_empty() {
-                        parts.push(format!("stderr:\n{}", output.stderr));
-                    }
-                    parts.push(format!("---\nExit code: {}", output.exit_code));
-                    if output.truncated {
-                        parts.push("*Output was truncated due to size limits.*".to_string());
-                    }
-                    parts.push("```".to_string());
-                    parts.join("\n")
-                }
-                Err(e) => format!("```\nError running command: {}\n```", e),
-            };
+                    Err(e) => format!("```\nError running command: {}\n```", e),
+                };
             let _ = tx.send(
                 json!({
                     "choices": [{
@@ -841,6 +834,15 @@ async fn chat_handler(
     code_mode_tool.seed_used_tools(used_tools);
     all_tools.push(Box::new(code_mode_tool));
 
+    // MCP tools are discovered lazily and cached. An unreachable server is
+    // logged and skipped so it can never break a chat turn.
+    let mcp = state
+        .read()
+        .expect("Unable to read share state")
+        .mcp
+        .clone();
+    all_tools.extend(mcp.tools().await);
+
     let workspace_path = workspace_root(&storage_path_owned, &workspace_id);
 
     let approval_stream = Arc::clone(&stream);
@@ -853,9 +855,10 @@ async fn chat_handler(
         let body = reason.to_string();
         tokio::spawn(async move {
             let payload = PushNotificationPayload::new(
+                NotificationType::Alert,
                 "Approval required",
                 &body,
-                Some(&notification_url),
+                Some(notification_url.as_str()),
                 None,
                 None,
             );
@@ -918,6 +921,7 @@ async fn chat_handler(
                     let session_id_for_notify = session_id.clone();
                     tokio::spawn(async move {
                         let payload = PushNotificationPayload::new(
+                            NotificationType::Chat,
                             "New chat response",
                             "New response after you disconnected.",
                             Some(&format!("/chat/?session_id={session_id_for_notify}")),

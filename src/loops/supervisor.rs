@@ -12,10 +12,10 @@
 //! when their send fails).
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use tokio::sync::mpsc;
@@ -36,7 +36,8 @@ use crate::ai::chat::{
 use crate::ai::tools::{ToolConfig, ToolRegistry};
 use crate::channels::subscribe::subscribe;
 use crate::channels::validate_channel_id;
-use crate::openai::{Message, Role};
+use crate::mcp::McpManager;
+use crate::openai::{BoxedToolCall, Message, Role};
 
 /// Configuration for the loop supervisor, assembled by the caller from server
 /// state and environment.
@@ -49,7 +50,51 @@ pub struct LoopSupervisorConfig {
     pub model: String,
     pub decision_model: String,
     pub storage_path: String,
+    pub index_path: String,
     pub vapid_key_path: String,
+    /// Shared MCP manager. Loops resolve MCP tool names from it; `None` when
+    /// MCP is unavailable (e.g. in tests or the CLI loop command).
+    pub mcp: Option<Arc<McpManager>>,
+}
+
+/// Resolve a loop's configured tool names against built-in and MCP tools.
+///
+/// Built-in tools come from `registry`; remaining names are looked up in the
+/// MCP server's advertised tools. MCP is queried only when a name is not
+/// built in, so loops that don't use MCP never connect to a server.
+async fn build_loop_tools(
+    registry: &ToolRegistry,
+    mcp: Option<&Arc<McpManager>>,
+    tool_names: &[String],
+) -> Result<Vec<BoxedToolCall>> {
+    let mut mcp_tools: HashMap<String, BoxedToolCall> =
+        if tool_names.iter().any(|name| !registry.contains(name)) {
+            match mcp {
+                Some(mcp) => mcp
+                    .tools()
+                    .await
+                    .into_iter()
+                    .map(|tool| (tool.function_name(), tool))
+                    .collect(),
+                None => HashMap::new(),
+            }
+        } else {
+            HashMap::new()
+        };
+
+    let mut tools = Vec::with_capacity(tool_names.len());
+    for name in tool_names {
+        if registry.contains(name) {
+            tools.push(registry.from_str(name)?);
+        } else if let Some(tool) = mcp_tools.remove(name) {
+            tools.push(tool);
+        } else {
+            return Err(anyhow!(
+                "unknown tool '{name}' (not a built-in tool or an available MCP tool)"
+            ));
+        }
+    }
+    Ok(tools)
 }
 
 /// How many runs to retain per loop. Loop events arrive continuously, so the
@@ -164,10 +209,12 @@ async fn run_loop(
         db: config.db.clone(),
         api_base_url: config.api_base_url.clone(),
         storage_path: config.storage_path.clone(),
+        index_path: config.index_path.clone(),
         vapid_key_path: config.vapid_key_path.clone(),
         session_id: record.id.clone(),
         notification_url: None,
         skill_registry: None,
+        mcp: config.mcp.clone(),
         api_hostname: config.api_hostname.clone(),
         api_key: config.api_key.clone(),
         model: config.model.clone(),
@@ -189,7 +236,8 @@ async fn run_loop(
             notification_url: Some(format!("{}/chat/?session_id={run_id}", config.api_base_url)),
             ..base_context.clone()
         };
-        let tools = match ToolRegistry::builtin(context).from_list(&tool_names) {
+        let registry = ToolRegistry::builtin(context);
+        let tools = match build_loop_tools(&registry, config.mcp.as_ref(), &tool_names).await {
             Ok(tools) => tools,
             Err(e) => {
                 tracing::warn!("loop '{}': failed to build tools: {}", record.id, e);
@@ -281,6 +329,7 @@ mod tests {
         .unwrap();
 
         let storage_path = dir.path().to_str().unwrap().to_string();
+        let index_path = dir.path().join("index").to_str().unwrap().to_string();
         let config = LoopSupervisorConfig {
             db,
             api_base_url: "http://localhost".to_string(),
@@ -289,7 +338,9 @@ mod tests {
             model: "test-model".to_string(),
             decision_model: "test-model".to_string(),
             storage_path,
+            index_path,
             vapid_key_path: dir.path().join("vapid").to_str().unwrap().to_string(),
+            mcp: None,
         };
         (dir, config)
     }
@@ -357,5 +408,48 @@ mod tests {
     #[test]
     fn stop_unknown_id_returns_false() {
         assert!(!stop("definitely-not-running"));
+    }
+
+    async fn registry(config: &LoopSupervisorConfig) -> ToolRegistry {
+        ToolRegistry::builtin(ToolConfig {
+            db: config.db.clone(),
+            api_base_url: config.api_base_url.clone(),
+            storage_path: config.storage_path.clone(),
+            index_path: config.index_path.clone(),
+            vapid_key_path: config.vapid_key_path.clone(),
+            session_id: "test-session".to_string(),
+            notification_url: None,
+            skill_registry: None,
+            mcp: None,
+            api_hostname: config.api_hostname.clone(),
+            api_key: config.api_key.clone(),
+            model: config.model.clone(),
+            decision_model: config.decision_model.clone(),
+        })
+    }
+
+    #[tokio::test]
+    async fn build_loop_tools_resolves_builtins_without_mcp() {
+        let (_dir, config) = setup().await;
+        let registry = registry(&config).await;
+        let tools = build_loop_tools(&registry, None, &["bash".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(tools[0].function_name(), "bash");
+    }
+
+    #[tokio::test]
+    async fn build_loop_tools_rejects_unknown_mcp_name_without_mcp() {
+        let (_dir, config) = setup().await;
+        let registry = registry(&config).await;
+        let err = build_loop_tools(&registry, None, &["gmail_search_threads".to_string()])
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            err.to_string()
+                .contains("unknown tool 'gmail_search_threads'"),
+            "{err}"
+        );
     }
 }

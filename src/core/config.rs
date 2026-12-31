@@ -1,6 +1,8 @@
 use std::env;
 use std::path::PathBuf;
 
+use crate::backup::S3Config;
+
 /// Returns the directory for caching fastembed model files.
 ///
 /// Checks `HQ_FASTEMBED_CACHE_DIR` env var first. Falls back to
@@ -25,6 +27,19 @@ pub fn fastembed_cache_dir() -> PathBuf {
     PathBuf::from(".fastembed_cache")
 }
 
+/// OAuth and endpoint configuration for the Google Workspace Gmail MCP server.
+#[derive(Clone, Debug)]
+pub struct GmailMcpConfig {
+    /// OAuth client ID for the Gmail MCP app.
+    pub client_id: String,
+    /// OAuth client secret for the Gmail MCP app.
+    pub client_secret: String,
+    /// OAuth redirect URI registered for the Gmail MCP app.
+    pub redirect_uri: String,
+    /// Endpoint of the Gmail MCP server.
+    pub url: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct AppConfig {
     pub notes_path: String,
@@ -37,13 +52,61 @@ pub struct AppConfig {
     pub note_search_api_url: String,
     pub gmail_api_client_id: String,
     pub gmail_api_client_secret: String,
-    pub google_search_api_key: String,
-    pub google_search_cx_id: String,
+    /// Gmail MCP configuration. `None` disables the Gmail MCP server.
+    pub gmail_mcp: Option<GmailMcpConfig>,
+    pub kagi_api_key: String,
     pub openai_model: String,
     pub openai_decision_model: String,
     pub openai_api_hostname: String,
     pub openai_api_key: String,
     pub system_message: String,
+    /// S3 configuration for periodic snapshot backups, if configured via
+    /// `HQ_S3_BUCKET`, `HQ_S3_ACCESS_KEY_ID`, and `HQ_S3_SECRET_ACCESS_KEY`.
+    pub backup_s3: Option<S3Config>,
+}
+
+/// Build the Gmail MCP config only when every required env var is present.
+///
+/// The MCP server stays disabled otherwise so hq can run without Gmail MCP
+/// set up.
+fn gmail_mcp_config_from_env() -> Option<GmailMcpConfig> {
+    fn env_value(name: &str) -> Option<String> {
+        env::var(name).ok().filter(|value| !value.is_empty())
+    }
+
+    let client_id = env_value("HQ_GMAIL_MCP_CLIENT_ID");
+    let client_secret = env_value("HQ_GMAIL_MCP_CLIENT_SECRET");
+    let redirect_uri = env_value("HQ_GMAIL_MCP_REDIRECT_URI");
+    let url = env_value("HQ_GMAIL_MCP_URL");
+
+    match (client_id, client_secret, redirect_uri, url) {
+        (Some(client_id), Some(client_secret), Some(redirect_uri), Some(url)) => {
+            Some(GmailMcpConfig {
+                client_id,
+                client_secret,
+                redirect_uri,
+                url,
+            })
+        }
+        (client_id, client_secret, redirect_uri, url) => {
+            if [
+                client_id.as_deref(),
+                client_secret.as_deref(),
+                redirect_uri.as_deref(),
+                url.as_deref(),
+            ]
+            .iter()
+            .any(|value| value.is_some())
+            {
+                tracing::warn!(
+                    "Gmail MCP is disabled: set all of HQ_GMAIL_MCP_CLIENT_ID, \
+                     HQ_GMAIL_MCP_CLIENT_SECRET, HQ_GMAIL_MCP_REDIRECT_URI, \
+                     and HQ_GMAIL_MCP_URL to enable it"
+                );
+            }
+            None
+        }
+    }
 }
 
 impl Default for AppConfig {
@@ -65,6 +128,7 @@ impl Default for AppConfig {
             std::env::var("HQ_GMAIL_CLIENT_ID").expect("Missing HQ_GMAIL_CLIENT_ID");
         let gmail_api_client_secret =
             std::env::var("HQ_GMAIL_CLIENT_SECRET").expect("Missing HQ_GMAIL_CLIENT_SECRET");
+        let gmail_mcp = gmail_mcp_config_from_env();
         let openai_api_hostname =
             env::var("HQ_LOCAL_LLM_HOST").unwrap_or_else(|_| "https://api.openai.com".to_string());
         let openai_api_key =
@@ -75,10 +139,9 @@ impl Default for AppConfig {
             env::var("HQ_LOCAL_DECISION_MODEL").unwrap_or_else(|_| openai_model.clone());
         let system_message = env::var("HQ_SYSTEM_MESSAGE")
             .unwrap_or_else(|_| "You are a helpful assistant.".to_string());
-        let google_search_api_key = std::env::var("HQ_GOOGLE_SEARCH_API_KEY")
-            .expect("Missing env var HQ_GOOGLE_SEARCH_API_KEY");
-        let google_search_cx_id = std::env::var("HQ_GOOGLE_SEARCH_CX_ID")
-            .expect("Missing env var HQ_GOOGLE_SEARCH_CX_ID");
+        let kagi_api_key =
+            std::env::var("HQ_KAGI_API_KEY").expect("Missing env var HQ_KAGI_API_KEY");
+        let backup_s3 = backup_s3_from_env();
 
         Self {
             notes_path: notes_path.clone(),
@@ -91,13 +154,51 @@ impl Default for AppConfig {
             note_search_api_url: note_search_api_url.clone(),
             gmail_api_client_id,
             gmail_api_client_secret,
-            google_search_api_key,
-            google_search_cx_id,
+            gmail_mcp,
+            kagi_api_key,
             openai_api_hostname,
             openai_api_key,
             openai_model,
             openai_decision_model,
             system_message,
+            backup_s3,
         }
     }
+}
+
+/// Read S3 backup configuration from the environment.
+///
+/// Returns `None` when the required variables are absent, so the server can
+/// run without backups configured. A partially configured environment is
+/// treated as unconfigured and logged.
+fn backup_s3_from_env() -> Option<S3Config> {
+    let bucket = env::var("HQ_S3_BUCKET").ok();
+    let access_key_id = env::var("HQ_S3_ACCESS_KEY_ID").ok();
+    let secret_access_key = env::var("HQ_S3_SECRET_ACCESS_KEY").ok();
+
+    let any_set = bucket.is_some() || access_key_id.is_some() || secret_access_key.is_some();
+    let (Some(bucket), Some(access_key_id), Some(secret_access_key)) =
+        (bucket, access_key_id, secret_access_key)
+    else {
+        if any_set {
+            tracing::warn!(
+                "S3 backup is partially configured; set HQ_S3_BUCKET, \
+                 HQ_S3_ACCESS_KEY_ID, and HQ_S3_SECRET_ACCESS_KEY to enable it"
+            );
+        }
+        return None;
+    };
+
+    let region = env::var("HQ_S3_REGION").unwrap_or_else(|_| "us-east-1".to_string());
+    let session_token = env::var("HQ_S3_SESSION_TOKEN")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+
+    Some(S3Config {
+        bucket,
+        region,
+        access_key_id,
+        secret_access_key,
+        session_token,
+    })
 }

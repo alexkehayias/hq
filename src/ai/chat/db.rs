@@ -1,7 +1,7 @@
 use anyhow::{Error, Result};
 use serde::Serialize;
 use serde_json::json;
-use tokio_rusqlite::rusqlite::OptionalExtension;
+use tokio_rusqlite::rusqlite::{OptionalExtension, TransactionBehavior};
 use tokio_rusqlite::{Connection, rusqlite};
 
 use crate::ai::chat::models::{BACKGROUND_TAG, Session, SessionMode};
@@ -60,7 +60,7 @@ pub async fn get_or_create_session(
         .call(move |conn| {
             // All tag-related database calls either all succeed or it
             // fails and rollsback to avoid inconsistent data
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
             // Insert a new session record if it doesn't already exist. If
             // it does exist, use the existing session mode, do not
@@ -365,7 +365,7 @@ pub async fn delete_chat_session(
     let s_id = session_id.to_owned();
     let result: DeletedChatSession = db
         .call(move |conn| {
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
             // 1. Delete chat messages (FK reference to session)
             let messages_deleted =

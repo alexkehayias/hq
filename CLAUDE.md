@@ -152,6 +152,27 @@ docker run -p 2222:2222 -d hq:latest
 - Vector search via `sqlite-vec` (384-dimensional embeddings from Fastembed)
 - Tables: `note_meta`, `vec_items`, `auth`, `push_subscription`, `chat_message`
 
+#### Connections and Concurrency
+
+**The server process has exactly one database connection for its lifetime.**
+`api::serve` opens it once via `async_db` and every component (handlers, loops,
+channels, jobs, tools, and the in-process `hq` bash builtin) reuses clones of
+that `Connection` handle. Do not call `async_db` or `open_db` from server code
+— thread an existing `Connection` (or `ToolConfig.db`) through instead.
+`tokio_rusqlite::Connection` is a cheap clone of a handle to a single worker
+thread; opening another connection adds a competing writer and a second
+serialization queue.
+
+- Standalone CLI processes (`hq tasks`, `hq loop`, `hq migrate`, `hq backup`,
+  `hq db`) still open their own connection via `async_db`/`open_db`.
+- The `hq` bash builtin runs the CLI in-process (`crates/cli/src/bashkit.rs`)
+  and passes the shared connection through `HqBuiltinFactory` and
+  `run_with_args_in(Some(db), ...)` so it does not open a new one.
+- `configure_connection` applies `journal_mode=WAL`, `synchronous=NORMAL`,
+  `busy_timeout`, and `BEGIN IMMEDIATE` to every connection. Write transactions
+  should use `IMMEDIATE` (the connection default) so deferred read-then-write
+  upgrades cannot fail with `SQLITE_BUSY`.
+
 #### Database Migrations (`src/core/db/migrations/`)
 
 Schema changes are Rust modules with `up` and optional `down` functions. The
@@ -197,16 +218,34 @@ latest schema.
 - `tools/` - AI-callable tools (bash, calendar, email, memory, note_search, tasks, web_search)
 - `skills/` - dynamically loaded skill system
 
+### MCP (`src/mcp/`)
+- `mod.rs` - `rmcp` client over the Streamable HTTP transport, and the
+  lazily connected `McpManager` cached in `AppState`
+- `tool.rs` - `McpTool`, which adapts an MCP tool definition to an OpenAI
+  function tool (server-prefixed names, raw JSON Schema parameters)
+- The Google Workspace Gmail MCP server is optional. It is enabled only when
+  all of `HQ_GMAIL_MCP_CLIENT_ID`, `HQ_GMAIL_MCP_CLIENT_SECRET`,
+  `HQ_GMAIL_MCP_REDIRECT_URI`, and `HQ_GMAIL_MCP_URL` are set; otherwise the
+  server runs without Gmail MCP tools and the OAuth routes return 503.
+  `HQ_GMAIL_MCP_REDIRECT_URI` must match the callback URL registered in the
+  Google Cloud project. Visit `GET /oauth/gmail` to start authorization; the
+  callback derives the account email from the `email` scope and stores the
+  refresh token separately from the Gmail API token. The OAuth client must
+  have **Use this client for an AI-powered agent** enabled and the
+  `gmailmcp.googleapis.com` service enabled in the Google Cloud project.
+- MCP tools are appended to the chat tool list on demand; an unreachable
+  server logs an error and the turn continues without its tools.
+
 ### API Server (`crates/api/src/`)
 Routes built with Axum:
 - `/api/chat` - chat sessions and streaming completions
 - `/api/notes` - note CRUD and search
-- `/api/email` - Gmail integration
 - `/api/calendar` - Google Calendar access
 - `/api/kv` - key-value store
 - `/api/push` - web push notification subscriptions
 - `/api/webhook` - inbound webhook handling
 - `/api/metrics` - usage metrics
+- `/oauth/gmail` - start Gmail MCP OAuth; `/oauth/gmail/callback` stores the refresh token
 
 #### Adding a New API Endpoint
 
@@ -252,14 +291,15 @@ async fn my_handler(
 Periodic jobs spawned on server start using Tokio tasks:
 - `GenerateSessionTitles` - auto-titles chat sessions
 - `GitSync` - syncs the notes repository
+- `BackupSnapshot` - uploads a snapshot backup to S3 every 24 hours (skipped when S3 is not configured)
 
 ### External Integrations (`src/google/`)
 - Gmail API via OAuth2
 - Google Calendar API
-- Custom search API for web search
+- Kagi Search API for web search (`src/kagi/`)
 
 ### CLI (`crates/cli/src/`)
-Subcommands via clap: `init`, `migrate`, `serve`, `index`, `rebuild`, `query`, `chat`, `auth`, `job`
+Subcommands via clap: `init`, `migrate`, `serve`, `index`, `rebuild`, `query`, `chat`, `auth`, `job`, `backup`
 
 ## Environment Variables
 
@@ -271,15 +311,23 @@ Subcommands via clap: `init`, `migrate`, `serve`, `index`, `rebuild`, `query`, `
 | `HQ_LOCAL_LLM_MODEL` | Model name (default: gpt-4.1-mini) |
 | `HQ_LOCAL_DECISION_MODEL` | Decisions API model (default: `HQ_LOCAL_LLM_MODEL`) |
 | `HQ_NOTES_REPO_URL` | Git repo URL for notes |
-| `HQ_GMAIL_CLIENT_ID/SECRET` | Gmail OAuth credentials |
+| `HQ_GMAIL_CLIENT_ID/SECRET` | Gmail API OAuth credentials |
+| `HQ_GMAIL_MCP_CLIENT_ID/SECRET` | Gmail MCP app OAuth credentials (optional; all MCP vars required to enable) |
+| `HQ_GMAIL_MCP_REDIRECT_URI` | Gmail MCP OAuth callback URL (optional; all MCP vars required to enable) |
+| `HQ_GMAIL_MCP_URL` | Gmail MCP endpoint (optional; all MCP vars required to enable) |
+| `HQ_KAGI_API_KEY` | API key for Kagi web search |
 | `HQ_VAPID_KEY_PATH` | Web push notification keys |
+| `HQ_S3_BUCKET` | S3 bucket for snapshot backups (`hq backup snapshot`) |
+| `HQ_S3_ACCESS_KEY_ID` / `HQ_S3_SECRET_ACCESS_KEY` | S3 credentials |
+| `HQ_S3_REGION` | S3 region (default: `us-east-1`) |
+| `HQ_S3_SESSION_TOKEN` | Optional temporary S3 credential token |
 
 ## Worktree Development
 
 This project uses git worktrees for isolated development. Each worktree gets its own storage, database, and server port.
 
 ```bash
-# One-command: create worktree, set up env, start Claude Code in herdr
+# One-command: create worktree, set up env, start Claude Code in a Rex session
 cargo run -p hq-cli -- develop <branch-name>
 
 # Or manually:
@@ -290,14 +338,14 @@ cargo run -p hq-cli -- develop . --no-init --no-examples
 ```
 
 Key behaviors:
-- **`hq develop`**: Creates a worktree, sets up storage, picks a port, runs init, loads example data, writes `.hq-data/.zshrc` with env vars (`HQ_STORAGE_PATH`, `HQ_PORT`, `HQ_HOST`), creates a herdr workspace with `ZDOTDIR` set, and starts Claude Code in it.
-- **Ports**: `hq develop` picks an available port starting from 2222 and sets `$HQ_PORT` in the herdr workspace (via `.zshrc`). `run.sh` requires `$HQ_PORT` to be set.
-- **Environment**: `hq develop` writes `.hq-data/.zshrc` that sources your zsh config then sets worktree-specific env vars. No env files are persisted to disk.
+- **`hq develop`**: Creates a worktree, sets up storage, picks a port, runs init, loads example data, and creates a Rex session labeled after the branch. The session's first window runs an interactive shell with `ZDOTDIR` pointed at `.hq-data`, so `.hq-data/.zshrc` sources your zsh config (API keys included) and exports `HQ_STORAGE_PATH`, `HQ_PORT`, and `HQ_HOST` before starting Claude Code.
+- **Ports**: `hq develop` picks an available port starting from 2222 and exports it as `$HQ_PORT`. `run.sh` requires `$HQ_PORT` to be set.
+- **Environment**: `hq develop` writes `.hq-data/.zshrc`, which sources your zsh config then sets the worktree-specific env vars. The Rex session sources it via `ZDOTDIR`, so the shell matches your normal zsh environment.
 - **`.claude/worktrees/`** is gitignored — worktree directories are not committed.
 - **Storage**: `.hq-data/` contains subdirs (`db/`, `index/`, `notes/`, etc.).
-- **Quick start**: `cargo run -p hq-cli -- develop <branch-name>` creates a worktree from main, runs setup, and launches Claude Code in a herdr workspace.
-- **herdr**: The develop command uses [herdr](https://herdr.dev/) as its terminal multiplexer. It starts a background herdr server if one isn't running, creates a workspace for the worktree, pre-spawns Claude Code in it, and attaches. Detach with `Ctrl-B Q` (server keeps running). Reattach later with bare `herdr`. Run `herdr server stop` to end sessions. Each worktree gets its own workspace in the shared default session.
-- **Worktrees vs workspaces**: A **worktree** is a Git concept — it's a directory on disk where a branch is checked out (created by `git worktree add`). A **workspace** is herdr's project-level container inside the running server; it holds tabs and panes (real terminals). The develop command pairs them 1:1: the worktree is your source code on disk, and the workspace is where Claude Code actually runs. The root pane's cwd points at the worktree directory, so terminals inside the workspace see your code. Detaching herdr leaves both intact — the worktree stays on disk, and the workspace (with Claude still running) persists in the server until you `herdr server stop`.
+- **Quick start**: `cargo run -p hq-cli -- develop <branch-name>` creates a worktree from main, runs setup, and launches Claude Code in a Rex session.
+- **Rex**: The develop command uses [Rex](https://www.superlogical.com/rex/) as its terminal multiplexer. It starts a Rex server if one isn't running, reuses a session labeled after the worktree or creates one, and starts Claude Code in it. Switch to the session in the Rex app; enabling Remote Control lets `hq develop` switch automatically. Sessions persist on the Rex server after the app disconnects.
+- **Worktrees vs sessions**: A **worktree** is a Git concept — it's a directory on disk where a branch is checked out (created by `git worktree add`). A **session** is Rex's container for windows (tabs) and blocks (terminals) inside the running server. The develop command pairs them 1:1: the worktree is your source code on disk, and the session is where Claude Code runs. The session's first terminal starts in the worktree directory.
 
 ## Testing
 

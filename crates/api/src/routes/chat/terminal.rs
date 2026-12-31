@@ -18,6 +18,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use tokio::sync::Mutex as AsyncMutex;
+use tokio_rusqlite::Connection;
 
 use super::public::{TerminalCwdResponse, TerminalRequest, TerminalResponse};
 use crate::public::ApiError;
@@ -90,6 +91,7 @@ impl TerminalRegistry {
 /// Look up a workspace's shell, creating it on first use. Concurrent first
 /// requests may build two shells; the loser is dropped.
 async fn get_or_create_shell(
+    db: &Connection,
     registry: &TerminalRegistry,
     storage_path: &str,
     workspace_path: &Path,
@@ -99,7 +101,7 @@ async fn get_or_create_shell(
         return Ok(shell);
     }
 
-    let bash = new_sandbox(storage_path, workspace_path, "/").await?;
+    let bash = new_sandbox(db, storage_path, workspace_path, "/").await?;
     Ok(registry.insert(workspace_id, Arc::new(AsyncMutex::new(bash))))
 }
 
@@ -172,8 +174,14 @@ pub async fn terminal_handler(
         return Ok((StatusCode::NOT_FOUND, "Workspace not found").into_response());
     }
 
-    let shell =
-        get_or_create_shell(&registry, &storage_path, &workspace_path, &workspace_id).await?;
+    let shell = get_or_create_shell(
+        &db,
+        &registry,
+        &storage_path,
+        &workspace_path,
+        &workspace_id,
+    )
+    .await?;
 
     let mut bash = shell.lock().await;
     let result = bash.exec(&body.command).await;

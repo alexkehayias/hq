@@ -3,6 +3,8 @@ use std::time::Duration;
 use tokio_rusqlite::Connection;
 
 use crate::core::AppConfig;
+pub mod backup_snapshot;
+pub use backup_snapshot::BackupSnapshot;
 pub mod generate_session_titles;
 pub use generate_session_titles::GenerateSessionTitles;
 pub mod git_sync;

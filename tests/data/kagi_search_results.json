@@ -1,0 +1,20 @@
+{
+  "meta": {
+    "trace": "97383064af92b8980b9b4d419b4ce4a9",
+    "ms": 314,
+    "node": "us-east4"
+  },
+  "data": {
+    "search": [
+      {
+        "url": "https://en.wikipedia.org/wiki/Steve_Jobs",
+        "title": "Steve Jobs - Wikipedia",
+        "snippet": "Steven Paul Jobs (February 24, 1955 – October 5, 2011) was an American businessman."
+      },
+      {
+        "url": "https://www.apple.com/stevejobs/",
+        "title": "Remembering Steve Jobs - Apple"
+      }
+    ]
+  }
+}

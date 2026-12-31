@@ -4,6 +4,7 @@ use std::io::{Read, Write};
 use std::os::fd::FromRawFd;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio_rusqlite::Connection;
 
 /// Register the `hq` sandbox builtin with the library.
 ///
@@ -11,8 +12,8 @@ use std::time::Duration;
 /// factory before dispatch. Every bash sandbox created afterwards can then run
 /// `hq` as a command.
 pub fn register_hq_builtin() {
-    hq::ai::tools::set_hq_builtin_factory(Arc::new(|storage_path| {
-        Box::new(HqBuiltin::new(storage_path))
+    hq::ai::tools::set_hq_builtin_factory(Arc::new(|db, storage_path| {
+        Box::new(HqBuiltin::new(db, storage_path))
     }));
 }
 
@@ -23,14 +24,19 @@ pub fn register_hq_builtin() {
 /// Help output is filtered to show only allowed subcommands.
 /// Arguments are forwarded to [`cli::run_with_args_in`], with stdout and stderr
 /// captured via Unix pipes and returned as the builtin's output.
+///
+/// Commands run in-process on the caller's shared database connection, so they
+/// do not open a second SQLite connection that would contend with the server.
 pub struct HqBuiltin {
     storage_path: String,
+    db: Connection,
 }
 
 impl HqBuiltin {
-    pub fn new(storage_path: impl Into<String>) -> Self {
+    pub fn new(db: Connection, storage_path: impl Into<String>) -> Self {
         Self {
             storage_path: storage_path.into(),
+            db,
         }
     }
 }
@@ -86,8 +92,11 @@ impl Builtin for HqBuiltin {
         args.extend(ctx.args.iter().cloned());
 
         let storage_path = self.storage_path.clone();
-        match capture_async(move || async move { cli::run_with_args_in(args, &storage_path).await })
-            .await
+        let db = self.db.clone();
+        match capture_async(move || async move {
+            cli::run_with_args_in(Some(db), &storage_path, args).await
+        })
+        .await
         {
             Ok(output) => {
                 if output.stderr.is_empty() {
@@ -255,15 +264,16 @@ mod tests {
     use hq_bash::Bash;
 
     /// Create a bash instance with the hq builtin registered.
-    fn bash_with_hq() -> Bash {
+    async fn bash_with_hq() -> Bash {
+        let db = Connection::open_in_memory().await.unwrap();
         Bash::builder()
-            .builtin("hq", Box::new(HqBuiltin::new(".")))
+            .builtin("hq", Box::new(HqBuiltin::new(db, ".")))
             .build()
     }
 
     #[tokio::test]
     async fn test_hq_help() {
-        let mut bash = bash_with_hq();
+        let mut bash = bash_with_hq().await;
         let result = bash.exec("hq --help").await.unwrap();
 
         let output = format!("{}{}", result.stdout, result.stderr);
@@ -299,7 +309,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_hq_no_args_shows_help() {
-        let mut bash = bash_with_hq();
+        let mut bash = bash_with_hq().await;
         let result = bash.exec("hq").await.unwrap();
 
         // With arg_required_else_help = true, no subcommand should
@@ -317,7 +327,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_hq_disallowed_subcommand() {
-        let mut bash = bash_with_hq();
+        let mut bash = bash_with_hq().await;
         let result = bash.exec("hq serve").await.unwrap();
 
         assert_ne!(result.exit_code, 0);
@@ -334,7 +344,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_hq_version() {
-        let mut bash = bash_with_hq();
+        let mut bash = bash_with_hq().await;
         let result = bash.exec("hq --version").await.unwrap();
 
         let output = format!("{}{}", result.stdout, result.stderr);
@@ -351,7 +361,7 @@ mod tests {
     #[tokio::test]
     async fn test_hq_echo_in_bash() {
         // Verify the hq builtin doesn't interfere with normal bash commands.
-        let mut bash = bash_with_hq();
+        let mut bash = bash_with_hq().await;
         let result = bash.exec("echo hello from bash").await.unwrap();
 
         assert_eq!(result.exit_code, 0);

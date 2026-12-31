@@ -5,14 +5,14 @@ use anyhow::{Result, anyhow};
 use tokio_rusqlite::Connection;
 
 use crate::ai::skills::SkillRegistry;
+use crate::mcp::McpManager;
 use crate::openai::{BoxedToolCall, ToolCall};
 
 use super::{
     BashTool, CalendarTool, CodeModeTool, CreateChannelTool, CreateLoopTool, DateTimeTool,
-    DecisionTool, DeleteLoopTool, EmailSearchTool, EmailUnreadTool, EmitChannelTool, ListLoopsTool,
-    ListSkillsTool, LoadSkillTool, MeetingSearchTool, NoteSearchTool, NotifyTool, PythonTool,
-    ReadSkillFileTool, SaveSkillTool, SearchSkillsTool, SubagentTool, TasksDueTodayTool,
-    TasksScheduledTodayTool, WebSearchTool, WebsiteViewTool, WorkOnSkillTool,
+    DecisionTool, DeleteLoopTool, EmitChannelTool, ListLoopsTool, ListSkillsTool, LoadSkillTool,
+    MermaidTool, NotifyTool, PythonTool, ReadSkillFileTool, SaveSkillTool, SearchSkillsTool,
+    SearchTool, SubagentTool, WebSearchTool, WebsiteViewTool, WorkOnSkillTool,
 };
 
 /// Shared dependencies needed to construct tools by name.
@@ -21,10 +21,15 @@ pub struct ToolConfig {
     pub db: Connection,
     pub api_base_url: String,
     pub storage_path: String,
+    pub index_path: String,
     pub vapid_key_path: String,
     pub session_id: String,
     pub notification_url: Option<String>,
     pub skill_registry: Option<Arc<RwLock<SkillRegistry>>>,
+    /// MCP servers whose tools are offered to the agent. Loops use this to
+    /// resolve configured MCP tool names; tools that don't need it leave it
+    /// `None`.
+    pub mcp: Option<Arc<McpManager>>,
     pub api_hostname: String,
     pub api_key: String,
     pub model: String,
@@ -91,13 +96,9 @@ impl ToolRegistry {
         registry.register::<DecisionTool>();
         registry.register::<NotifyTool>();
         registry.register::<CalendarTool>();
-        registry.register::<NoteSearchTool>();
-        registry.register::<MeetingSearchTool>();
+        registry.register::<SearchTool>();
+        registry.register::<MermaidTool>();
         registry.register::<WebSearchTool>();
-        registry.register::<EmailUnreadTool>();
-        registry.register::<EmailSearchTool>();
-        registry.register::<TasksDueTodayTool>();
-        registry.register::<TasksScheduledTodayTool>();
         registry.register::<SubagentTool>();
         registry.register::<CreateLoopTool>();
         registry.register::<ListLoopsTool>();
@@ -141,6 +142,11 @@ impl ToolRegistry {
         names.iter().map(|n| self.from_str(n)).collect()
     }
 
+    /// Whether a tool with this name is registered.
+    pub fn contains(&self, name: &str) -> bool {
+        self.constructors.contains_key(name)
+    }
+
     /// Sorted tool names, for help / error messages.
     pub fn available_names(&self) -> Vec<String> {
         let mut names: Vec<String> = self.constructors.keys().cloned().collect();
@@ -168,10 +174,12 @@ mod tests {
             db,
             api_base_url: "http://localhost:2222".to_string(),
             storage_path: dir.path().to_string_lossy().to_string(),
+            index_path: dir.path().join("index").to_string_lossy().to_string(),
             vapid_key_path: String::new(),
             session_id: "test-session".to_string(),
             notification_url: None,
             skill_registry: None,
+            mcp: None,
             api_hostname: "https://api.openai.com".to_string(),
             api_key: "test-key".to_string(),
             model: "gpt-4".to_string(),
@@ -191,6 +199,12 @@ mod tests {
             registry.from_str("subagent").unwrap().function_name(),
             "subagent"
         );
+        assert_eq!(
+            registry.from_str("render_mermaid").unwrap().function_name(),
+            "render_mermaid"
+        );
+        assert!(registry.contains("bash"));
+        assert!(!registry.contains("gmail_search_threads"));
     }
 
     #[tokio::test]

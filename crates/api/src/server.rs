@@ -11,7 +11,7 @@ use hq::ai::skills::SkillRegistry;
 use hq::channels::default::{register_agent_channels, start_default_channels};
 use hq::channels::errors::{ErrorChannelLayer, register as register_error_channel};
 use hq::core::{AppConfig, db::async_db};
-use hq::jobs::{GenerateSessionTitles, GitSync, spawn_periodic_job};
+use hq::jobs::{BackupSnapshot, GenerateSessionTitles, GitSync, spawn_periodic_job};
 use hq::loops::supervisor::{self as loops, LoopSupervisorConfig};
 
 /// Directives used when `RUST_LOG` is unset.
@@ -30,7 +30,10 @@ pub fn app(shared_state: Arc<RwLock<AppState>>) -> Router {
 
     let router = Router::new()
         // API routes
-        .nest("/api", routes::router());
+        .nest("/api", routes::router())
+        // OAuth callback and initiation routes (registered at the root so the
+        // redirect URI matches https://<host>/oauth/gmail/callback)
+        .nest("/oauth", routes::oauth::router());
 
     // Static assets: embedded in the binary (prod), or served from disk (dev).
     let router = assets::attach_assets(router);
@@ -65,6 +68,7 @@ pub async fn serve(host: String, port: String, config: AppConfig) {
         .await
         .expect("Failed to create skill registry");
     let app_state = AppState::new(db.clone(), config.clone(), skill_registry);
+    let mcp = app_state.mcp.clone();
     let shared_state = Arc::new(RwLock::new(app_state));
     let app = app(Arc::clone(&shared_state));
 
@@ -101,7 +105,9 @@ pub async fn serve(host: String, port: String, config: AppConfig) {
         model: config.openai_model.clone(),
         decision_model: config.openai_decision_model.clone(),
         storage_path: config.storage_path.clone(),
+        index_path: config.index_path.clone(),
         vapid_key_path: config.vapid_key_path.clone(),
+        mcp: Some(mcp),
     };
     if let Err(e) = loops::respawn_all(loop_config).await {
         tracing::warn!("failed to respawn channel loops: {}", e);
@@ -110,6 +116,7 @@ pub async fn serve(host: String, port: String, config: AppConfig) {
     // Run background jobs. Each job is spawned in it's own tokio task
     // in a loop.
     spawn_periodic_job(config.clone(), db.clone(), GitSync);
+    spawn_periodic_job(config.clone(), db.clone(), BackupSnapshot);
     spawn_periodic_job(config, db, GenerateSessionTitles);
 
     axum::serve(listener, app).await.unwrap();

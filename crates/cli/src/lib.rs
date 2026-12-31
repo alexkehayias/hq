@@ -2,10 +2,13 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::env;
 use std::time::Duration;
+use tokio_rusqlite::Connection;
 
 pub mod auth;
+pub mod backup;
 pub mod bashkit;
 pub mod chat;
+pub mod db;
 pub mod develop;
 pub mod eval;
 pub mod example_data;
@@ -112,7 +115,7 @@ enum Command {
         #[arg(long, num_args = 1..)]
         tools: Vec<String>,
     },
-    /// Set up a development worktree with herdr and Claude Code
+    /// Set up a development worktree with Rex and Claude Code
     Develop {
         /// Branch/worktree name
         name: String,
@@ -185,6 +188,16 @@ enum Command {
     Session {
         #[command(subcommand)]
         command: SessionCommand,
+    },
+    /// Inspect the hq database
+    Db {
+        #[command(subcommand)]
+        command: db::DbCommand,
+    },
+    /// Create snapshot backups and upload them to S3
+    Backup {
+        #[command(subcommand)]
+        command: backup::BackupCommand,
     },
 }
 
@@ -272,7 +285,7 @@ pub struct Cli {
 pub async fn run() -> Result<()> {
     let cli = Cli::parse();
     let storage_path = env::var("HQ_STORAGE_PATH").unwrap_or("./".to_string());
-    run_dispatch(cli, &storage_path).await
+    run_dispatch(None, &storage_path, cli).await
 }
 
 /// Run the CLI with explicit arguments (for programmatic use, e.g. bashkit).
@@ -283,19 +296,26 @@ pub async fn run() -> Result<()> {
 /// it should use [`run_with_args_in`].
 pub async fn run_with_args(args: Vec<String>) -> Result<()> {
     let storage_path = env::var("HQ_STORAGE_PATH").unwrap_or("./".to_string());
-    run_with_args_in(args, &storage_path).await
+    run_with_args_in(None, &storage_path, args).await
 }
 
 /// Run the CLI with explicit arguments and an explicit storage root.
 ///
 /// The first element should be the program name (e.g. "hq"), followed by
 /// subcommand and flags — matching what would be passed on the command line.
-pub async fn run_with_args_in(args: Vec<String>, storage_path: &str) -> Result<()> {
+/// When `db` is `Some`, commands that use the database reuse that connection
+/// instead of opening their own (the in-process `hq` sandbox builtin passes
+/// the server's connection so it does not contend with it).
+pub async fn run_with_args_in(
+    db: Option<Connection>,
+    storage_path: &str,
+    args: Vec<String>,
+) -> Result<()> {
     let cli = Cli::try_parse_from(args)?;
-    run_dispatch(cli, storage_path).await
+    run_dispatch(db, storage_path, cli).await
 }
 
-async fn run_dispatch(cli: Cli, storage_path: &str) -> Result<()> {
+async fn run_dispatch(db: Option<Connection>, storage_path: &str, cli: Cli) -> Result<()> {
     // Make `hq` available inside agent bash sandboxes for every entry point
     // (including `serve`, which runs the API in this same process).
     bashkit::register_hq_builtin();
@@ -367,6 +387,7 @@ async fn run_dispatch(cli: Cli, storage_path: &str) -> Result<()> {
             let note_search_api_url = env::var("HQ_NOTE_SEARCH_API_URL").ok();
             chat::run(
                 &vec_db_path,
+                &index_path,
                 note_search_api_url.as_deref(),
                 &api_hostname,
                 &api_key,
@@ -406,6 +427,7 @@ async fn run_dispatch(cli: Cli, storage_path: &str) -> Result<()> {
                     model: &model,
                     decision_model: &decision_model,
                     storage_path,
+                    index_path: &index_path,
                     vapid_key_path: &vapid_key_path,
                     title: &title,
                     channels: &channel,
@@ -442,7 +464,7 @@ async fn run_dispatch(cli: Cli, storage_path: &str) -> Result<()> {
             let model = model
                 .unwrap_or_else(|| env::var("HQ_LOCAL_LLM_MODEL").expect("Missing model name"));
 
-            eval::run(vec_db_path, api_hostname, api_key, model, file, dry_run).await?;
+            eval::run(db, vec_db_path, api_hostname, api_key, model, file, dry_run).await?;
         }
         Some(Command::Python { command, script }) => {
             python::run(command, script).await?;
@@ -468,11 +490,17 @@ async fn run_dispatch(cli: Cli, storage_path: &str) -> Result<()> {
             example_data::run(&notes_path, &index_path, &vec_db_path).await?;
         }
         Some(Command::Projects { command }) => {
-            let db = hq::core::db::async_db(&vec_db_path).await?;
+            let db = match db {
+                Some(db) => db,
+                None => async_db(&vec_db_path).await?,
+            };
             projects::run(command, &db).await?;
         }
         Some(Command::Tasks { command }) => {
-            let task_db = hq::core::db::async_db(&vec_db_path).await?;
+            let task_db = match db {
+                Some(db) => db,
+                None => async_db(&vec_db_path).await?,
+            };
             match command {
                 TasksCommand::Create {
                     title,
@@ -561,6 +589,33 @@ async fn run_dispatch(cli: Cli, storage_path: &str) -> Result<()> {
                 session::run_get(db, &id).await?;
             }
         },
+        Some(Command::Db { command }) => {
+            db::run(&vec_db_path, command)?;
+        }
+        Some(Command::Backup { command }) => {
+            let bucket = env::var("HQ_S3_BUCKET").context("Missing env var HQ_S3_BUCKET")?;
+            let access_key_id =
+                env::var("HQ_S3_ACCESS_KEY_ID").context("Missing env var HQ_S3_ACCESS_KEY_ID")?;
+            let secret_access_key = env::var("HQ_S3_SECRET_ACCESS_KEY")
+                .context("Missing env var HQ_S3_SECRET_ACCESS_KEY")?;
+            let region = env::var("HQ_S3_REGION").unwrap_or_else(|_| "us-east-1".to_string());
+            let session_token = env::var("HQ_S3_SESSION_TOKEN")
+                .ok()
+                .filter(|value| !value.trim().is_empty());
+            backup::run(
+                backup::BackupConfig {
+                    storage_path: storage_path.to_string(),
+                    vec_db_path: vec_db_path.clone(),
+                    bucket,
+                    region,
+                    access_key_id,
+                    secret_access_key,
+                    session_token,
+                },
+                command,
+            )
+            .await?;
+        }
         None => {}
     }
 

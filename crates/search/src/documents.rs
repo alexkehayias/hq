@@ -178,6 +178,9 @@ async fn similar_documents(
 async fn embed_query(embedding_cache_dir: &Path, text: String) -> Result<Vec<f32>> {
     let cache_dir = embedding_cache_dir.to_path_buf();
     tokio::task::spawn_blocking(move || {
+        // See `upsert_embeddings`: ureq needs a process-wide provider to use
+        // the post-quantum-capable aws-lc-rs backend instead of ring.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let mut model = TextEmbedding::try_new(
             InitOptions::new(EmbeddingModel::BGESmallENV15)
                 .with_show_download_progress(true)

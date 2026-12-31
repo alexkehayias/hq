@@ -102,7 +102,11 @@ docker run -p 2222:2222 -d hq:latest
 - `HQ_VAPID_KEY_PATH` for push notifications
 - `HQ_NOTE_SEARCH_API_URL` for the note search AI tool
 - `HQ_GMAIL_CLIENT_ID` and `HQ_GMAIL_CLIENT_SECRET` for the gmail API
-- `HQ_GOOGLE_SEARCH_API_KEY` and `HQ_GOOGLE_SEARCH_CX_ID` for the Google search API
+- `HQ_GMAIL_MCP_CLIENT_ID` and `HQ_GMAIL_MCP_CLIENT_SECRET` for the Gmail MCP OAuth app (optional)
+- `HQ_GMAIL_MCP_URL` for the Gmail MCP server (optional)
+- `HQ_GMAIL_MCP_REDIRECT_URI` for the Gmail MCP OAuth callback URL (optional)
+  Gmail MCP is enabled only when all four `HQ_GMAIL_MCP_*` variables are set.
+- `HQ_KAGI_API_KEY` for the Kagi search API
 - `HQ_LOCAL_LLM_HOST` for the OpenAI API hostname (defaults to "https://api.openai.com" if not set)
 - `HQ_CALENDAR_EMAIL` to us for meeting prep
 - `HQ_LOCAL_LLM_MODEL` for the OpenAI model to use (defaults to "gpt-4.1-mini" if not set)
@@ -124,7 +128,31 @@ Searching the index uses AQL (Alex Query Language) which is roughly `orgql` synt
 |-----------------|----------------------------|--------------------------------------------------------|
 | Fielded Term    | `title:rust`               | Single term                                            |
 | Phrase          | `title:"rust programming"` | Quoted term                                            |
-| Multiple Values | `title:rust,python`        | Multiple values separated by comma are AND-ed together |
-| Default Term    | `hello world`              | Defaults to searching the body and title field         |
-| Negation        | `-title:rust`              | Negates any term                                       |
-| Range           | `date:>2025-01-01`         | Operations supported `>`, `>=`, `<`, `<=`              |
+| Multiple Values | `tags:work,urgent`         | Comma-separated values are OR-ed together              |
+| Repeated Field  | `tags:work tags:urgent`    | Repeating a field is AND-ed                            |
+| Default Term    | `hello world`              | Searches the title and body fields                     |
+| Negation        | `-title:rust`              | Prefixing a term with `-` negates it                   |
+| Field Exists    | `deadline:`                | Matches documents that have a value in the field       |
+| Range           | `date:>2025-01-01`         | Operations supported `>`, `>=`, `<`, `<=` on date fields |
+
+There are no explicit `AND` / `OR` / `NOT` keywords. Terms separated by
+spaces are AND-ed; values separated by commas are OR-ed; prefix a term with
+`-` to negate it. Comma OR works only within one field — for OR across
+different fields, run separate searches. To search for the literal word
+`AND`, `OR`, or `NOT`, quote it (`"AND"`).
+
+### Fields
+
+`title`, `body`, `tags` (alias `tag`), `status` (alias `todo`), `category`
+(alias `project`), `type` (`note`, `task`, `meeting`, `heading`, `chat`),
+`date`, `scheduled`, `deadline` (alias `due`), `closed`, `file_name`, `id`,
+`chat_role`.
+
+Task statuses are `todo`, `next`, `waiting`, `done`, `canceled`, and
+`someday`.
+
+Queries are validated before they run: unknown fields, invalid `type`
+values, ranges on non-date fields, and malformed `YYYY-MM-DD` dates produce
+an error explaining what was expected. The AI `search` tool uses the same
+validation and returns those messages to the model so it can correct the
+query.

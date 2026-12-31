@@ -24,8 +24,13 @@ type SharedState = Arc<RwLock<AppState>>;
 /// Maximum size of a single upload request.
 const MAX_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
 
-/// Image extensions accepted as chat attachments.
+/// Image extensions accepted as chat attachments. Raster only: SVG can carry
+/// scripts, and attachments are uploaded by clients.
 const IMAGE_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
+
+/// Image extensions served from the workspace `files/` directory. SVG is
+/// included because agent tools render charts there; uploads stay raster-only.
+const SERVED_IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "svg"];
 
 /// Content type reported for text/code workspace uploads.
 const TEXT_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
@@ -78,6 +83,7 @@ fn content_type_for(ext: &str) -> &'static str {
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
+        "svg" => "image/svg+xml",
         _ => "application/octet-stream",
     }
 }
@@ -385,7 +391,7 @@ async fn get_file(
     };
 
     let ext = extension_of(&filename).unwrap_or_default();
-    if !IMAGE_EXTENSIONS.contains(&ext.as_str()) {
+    if !SERVED_IMAGE_EXTENSIONS.contains(&ext.as_str()) {
         return Ok((StatusCode::BAD_REQUEST, "Unsupported file type").into_response());
     }
 
@@ -401,11 +407,29 @@ async fn get_file(
         .join(&filename);
 
     match tokio::fs::read(&path).await {
-        Ok(bytes) => Ok((
-            [(axum::http::header::CONTENT_TYPE, content_type_for(&ext))],
-            bytes,
-        )
-            .into_response()),
+        Ok(bytes) => {
+            let mut response = (
+                [(axum::http::header::CONTENT_TYPE, content_type_for(&ext))],
+                bytes,
+            )
+                .into_response();
+            if ext == "svg" {
+                // The chat UI renders this through an <img>, where scripts do
+                // not run. A direct visit would execute them, so block active
+                // content on the response itself.
+                response.headers_mut().insert(
+                    axum::http::header::CONTENT_SECURITY_POLICY,
+                    axum::http::HeaderValue::from_static(
+                        "default-src 'none'; style-src 'unsafe-inline'",
+                    ),
+                );
+                response.headers_mut().insert(
+                    axum::http::header::X_CONTENT_TYPE_OPTIONS,
+                    axum::http::HeaderValue::from_static("nosniff"),
+                );
+            }
+            Ok(response)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             Ok((StatusCode::NOT_FOUND, "File not found").into_response())
         }

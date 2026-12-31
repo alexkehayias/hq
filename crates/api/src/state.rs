@@ -8,6 +8,7 @@ use crate::routes::chat::TerminalRegistry;
 use crate::routes::chat::stream::ChatStreamRegistry;
 use hq::ai::skills::SkillRegistry;
 use hq::core::AppConfig;
+use hq::mcp::McpManager;
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct LastSelection {
@@ -32,10 +33,13 @@ pub struct AppState {
     // Tool-call approval prompts awaiting the user's answer, keyed by approval
     // id. In-memory only: a restart drops unanswered prompts.
     pub approvals: ApprovalRegistry,
+    // Lazily connected MCP servers whose tools are offered to the agent.
+    pub mcp: Arc<McpManager>,
 }
 
 impl AppState {
     pub fn new(db: Connection, config: AppConfig, skill_registry: SkillRegistry) -> Self {
+        let mcp = Arc::new(McpManager::from_config(db.clone(), &config));
         Self {
             latest_selection: None,
             db,
@@ -44,6 +48,7 @@ impl AppState {
             streams: ChatStreamRegistry::default(),
             terminals: TerminalRegistry::default(),
             approvals: ApprovalRegistry::default(),
+            mcp,
         }
     }
 }

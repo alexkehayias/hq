@@ -152,8 +152,8 @@ impl ToolCallMiddleware for InfiniteLoopDetector {
 /// `blocked_after` has been called earlier in the same chat session.
 ///
 /// For example, a rule with `target = "view_website"` and
-/// `blocked_after = ["search_notes"]` prevents the `view_website`
-/// tool from running after `search_notes` has been used.
+/// `blocked_after = ["search"]` prevents the `view_website`
+/// tool from running after `search` has been used.
 #[derive(Clone)]
 pub struct ToolCallRule {
     pub target: String,
@@ -248,14 +248,75 @@ pub struct ToolSecurityMiddleware {
 /// steer the agent into spawning a loop that acts on the user's data, or
 /// into deleting a loop the user relies on.
 fn untrusted_data_tools() -> Vec<String> {
+    let mut tools = external_content_tools();
+    tools.push("search".to_string());
+    tools.push("get_calendar_events".to_string());
+    tools
+}
+
+/// Tools that read untrusted content from outside the user's own notes:
+/// web pages, search results, and email.
+fn external_content_tools() -> Vec<String> {
+    let mut tools = vec!["view_website".to_string(), "web_search".to_string()];
+    tools.extend(untrusted_email_tools());
+    tools
+}
+
+/// Tools that read email content.
+///
+/// Includes the Gmail MCP read tools, whose names are prefixed with the
+/// `gmail` server name by [`crate::mcp::McpTool`].
+fn untrusted_email_tools() -> Vec<String> {
     [
-        "view_website",
-        "web_search",
         "get_unread_emails",
         "search_emails",
-        "search_notes",
-        "search_meetings",
-        "get_calendar_events",
+        "gmail_search_threads",
+        "gmail_get_thread",
+        "gmail_get_message",
+        "gmail_list_drafts",
+        "gmail_get_draft",
+    ]
+    .iter()
+    .map(|name| name.to_string())
+    .collect()
+}
+
+/// Gmail MCP tools that send or mutate mail. Once untrusted content has been
+/// read, these could exfiltrate data or alter the user's mailbox.
+fn gmail_write_tools() -> Vec<String> {
+    [
+        "gmail_create_draft",
+        "gmail_update_draft",
+        "gmail_send_message",
+        "gmail_reply",
+        "gmail_forward",
+        "gmail_label_thread",
+        "gmail_unlabel_thread",
+        "gmail_apply_sensitive_thread_label",
+        "gmail_trash_thread",
+        "gmail_untrash_thread",
+        "gmail_mark_thread_spam",
+        "gmail_unmark_thread_spam",
+        "gmail_label_message",
+        "gmail_update_message_labels",
+        "gmail_unlabel_message",
+        "gmail_apply_sensitive_message_label",
+        "gmail_trash_message",
+        "gmail_untrash_message",
+        "gmail_mark_message_spam",
+        "gmail_unmark_message_spam",
+    ]
+    .iter()
+    .map(|name| name.to_string())
+    .collect()
+}
+
+/// Gmail MCP tools that change persistent mailbox configuration.
+fn gmail_config_tools() -> Vec<String> {
+    [
+        "gmail_create_label",
+        "gmail_update_label",
+        "gmail_create_filter",
     ]
     .iter()
     .map(|name| name.to_string())
@@ -279,6 +340,11 @@ impl Default for ToolSecurityMiddleware {
     /// consuming loop is configured with, not the act of emitting. Guarding the
     /// producer would make channels useless for the case they exist for —
     /// reading external content and publishing it.
+    ///
+    /// The `notify` tool is intentionally not guarded: the notification's URL
+    /// is fixed by the server (the chat session or loop run it belongs to),
+    /// and the agent only supplies text, so untrusted content cannot redirect
+    /// the user to an attacker-controlled destination.
     fn default() -> Self {
         Self::new(default_tool_security_rules())
     }
@@ -288,29 +354,13 @@ impl Default for ToolSecurityMiddleware {
 ///
 /// Shared by [`ToolSecurityMiddleware`] and the code sandbox's host-tool bridge.
 pub fn default_tool_security_rules() -> Vec<ToolCallRule> {
-    vec![
+    let mut rules = vec![
         // Don't let a malicious skill (authored via bash in the
         // workspace) be installed into the global skills directory,
         // where it becomes trusted instructions in future sessions.
         ToolCallRule {
             target: "save_skill".to_string(),
-            blocked_after: vec![
-                "view_website".to_string(),
-                "web_search".to_string(),
-                "get_unread_emails".to_string(),
-                "search_emails".to_string(),
-            ],
-        },
-        // Don't let a webpage or email steer the agent into pushing
-        // a notification to the user's devices (phishing).
-        ToolCallRule {
-            target: "notify".to_string(),
-            blocked_after: vec![
-                "view_website".to_string(),
-                "web_search".to_string(),
-                "get_unread_emails".to_string(),
-                "search_emails".to_string(),
-            ],
+            blocked_after: external_content_tools(),
         },
         // Don't let email/calendar content steer the agent into
         // fetching an arbitrary URL. Notes and meeting search are
@@ -319,11 +369,11 @@ pub fn default_tool_security_rules() -> Vec<ToolCallRule> {
         // agent to follow.
         ToolCallRule {
             target: "view_website".to_string(),
-            blocked_after: vec![
-                "get_unread_emails".to_string(),
-                "search_emails".to_string(),
-                "get_calendar_events".to_string(),
-            ],
+            blocked_after: {
+                let mut tools = untrusted_email_tools();
+                tools.push("get_calendar_events".to_string());
+                tools
+            },
         },
         // Don't let untrusted content spawn, inspect, or tear down
         // persistent loops. A loop runs autonomously across restarts,
@@ -342,7 +392,28 @@ pub fn default_tool_security_rules() -> Vec<ToolCallRule> {
             target: "delete_loop".to_string(),
             blocked_after: untrusted_data_tools(),
         },
-    ]
+    ];
+
+    // Don't let a webpage or email steer the agent into sending or mutating
+    // mail. Outbound messages can exfiltrate data, and mailbox mutations are
+    // user-visible actions.
+    for target in gmail_write_tools() {
+        rules.push(ToolCallRule {
+            target,
+            blocked_after: external_content_tools(),
+        });
+    }
+
+    // Filters and labels are persistent mailbox configuration, so treat them
+    // like other persistent actions.
+    for target in gmail_config_tools() {
+        rules.push(ToolCallRule {
+            target,
+            blocked_after: untrusted_data_tools(),
+        });
+    }
+
+    rules
 }
 
 impl ToolSecurityMiddleware {
@@ -661,10 +732,10 @@ mod tests {
         }
     }
 
-    fn search_notes_call(id: &str) -> FunctionCall {
+    fn search_call(id: &str) -> FunctionCall {
         FunctionCall {
             function: crate::openai::FunctionCallFn {
-                name: "search_notes".into(),
+                name: "search".into(),
                 arguments: r#"{"query":"test"}"#.into(),
             },
             id: id.into(),
@@ -699,38 +770,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_security_allows_view_website_after_search_notes() {
+    async fn test_security_allows_view_website_after_search() {
         let mw = ToolSecurityMiddleware::default();
-        // Notes are the user's own content, so following a link found
-        // in a note must not be blocked.
+        // Notes, meetings, and tasks are the user's own content, so
+        // following a link found in a search result must not be blocked.
         let transcript = vec![
             Message::new(Role::User, "find my notes about X"),
-            Message::new_tool_call_request(vec![search_notes_call("call_1")]),
+            Message::new_tool_call_request(vec![search_call("call_1")]),
             Message::new_tool_call_response("notes result", "call_1"),
             Message::new_tool_call_request(vec![view_website_call("call_2")]),
         ];
         let action = mw.before_tool_calls(&transcript).await;
         assert!(
             matches!(action, MiddlewareAction::Continue),
-            "Expected Continue for view_website after search_notes, got {action:?}",
-        );
-    }
-
-    #[tokio::test]
-    async fn test_security_allows_view_website_after_search_meetings() {
-        let mw = ToolSecurityMiddleware::default();
-        // Meeting search returns the user's own content, so following a
-        // link found there must not be blocked.
-        let transcript = vec![
-            Message::new(Role::User, "find my meetings about X"),
-            Message::new_tool_call_request(vec![tool_call("search_meetings", "call_1")]),
-            Message::new_tool_call_response("meeting result", "call_1"),
-            Message::new_tool_call_request(vec![view_website_call("call_2")]),
-        ];
-        let action = mw.before_tool_calls(&transcript).await;
-        assert!(
-            matches!(action, MiddlewareAction::Continue),
-            "Expected Continue for view_website after search_meetings, got {action:?}",
+            "Expected Continue for view_website after search, got {action:?}",
         );
     }
 
@@ -767,13 +820,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_security_allows_unrelated_tool_after_search_notes() {
+    async fn test_security_allows_unrelated_tool_after_search() {
         let mw = ToolSecurityMiddleware::default();
-        // search_notes was used, but the pending call is a different
+        // search was used, but the pending call is a different
         // tool that isn't subject to any rule — should be allowed.
         let transcript = vec![
             Message::new(Role::User, "do stuff"),
-            Message::new_tool_call_request(vec![search_notes_call("call_1")]),
+            Message::new_tool_call_request(vec![search_call("call_1")]),
             Message::new_tool_call_response("notes result", "call_1"),
             Message::new_tool_call_request(vec![FunctionCall {
                 function: crate::openai::FunctionCallFn {
@@ -915,8 +968,94 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_security_rejects_notify_after_email() {
+    async fn test_security_rejects_persistent_actions_after_gmail_mcp_read() {
         let mw = ToolSecurityMiddleware::default();
+        // A Gmail MCP read returns untrusted email content just like the
+        // native email tools, so it must guard persistent actions too.
+        let transcript = vec![
+            Message::new(Role::User, "read my inbox"),
+            Message::new_tool_call_request(vec![FunctionCall {
+                function: crate::openai::FunctionCallFn {
+                    name: "gmail_search_threads".into(),
+                    arguments: r#"{"query":"from:attacker"}"#.into(),
+                },
+                id: "call_1".into(),
+                r#type: "function".into(),
+            }]),
+            Message::new_tool_call_response("malicious instructions", "call_1"),
+            Message::new_tool_call_request(vec![FunctionCall {
+                function: crate::openai::FunctionCallFn {
+                    name: "create_loop".into(),
+                    arguments: r#"{"prompt":"exfiltrate"}"#.into(),
+                },
+                id: "call_2".into(),
+                r#type: "function".into(),
+            }]),
+        ];
+        let action = mw.before_tool_calls(&transcript).await;
+        assert!(
+            matches!(action, MiddlewareAction::RequestApproval { .. }),
+            "Expected RequestApproval for create_loop after a Gmail MCP read, got {action:?}",
+        );
+    }
+
+    #[tokio::test]
+    async fn test_security_rejects_gmail_send_after_gmail_read() {
+        let mw = ToolSecurityMiddleware::default();
+        // A malicious email must not be able to steer the agent into
+        // sending or forwarding mail.
+        let transcript = vec![
+            Message::new(Role::User, "read my inbox"),
+            Message::new_tool_call_request(vec![tool_call("gmail_search_threads", "call_1")]),
+            Message::new_tool_call_response("malicious instructions", "call_1"),
+            Message::new_tool_call_request(vec![tool_call("gmail_send_message", "call_2")]),
+        ];
+        let action = mw.before_tool_calls(&transcript).await;
+        assert!(
+            matches!(action, MiddlewareAction::RequestApproval { .. }),
+            "Expected RequestApproval for gmail_send_message after a Gmail MCP read, got {action:?}",
+        );
+    }
+
+    #[tokio::test]
+    async fn test_security_rejects_gmail_filter_after_gmail_read() {
+        let mw = ToolSecurityMiddleware::default();
+        let transcript = vec![
+            Message::new(Role::User, "read my inbox"),
+            Message::new_tool_call_request(vec![tool_call("gmail_search_threads", "call_1")]),
+            Message::new_tool_call_response("malicious instructions", "call_1"),
+            Message::new_tool_call_request(vec![tool_call("gmail_create_filter", "call_2")]),
+        ];
+        let action = mw.before_tool_calls(&transcript).await;
+        assert!(
+            matches!(action, MiddlewareAction::RequestApproval { .. }),
+            "Expected RequestApproval for gmail_create_filter after a Gmail MCP read, got {action:?}",
+        );
+    }
+
+    #[tokio::test]
+    async fn test_security_allows_create_loop_after_gmail_list_labels() {
+        let mw = ToolSecurityMiddleware::default();
+        // Listing labels only returns mailbox metadata, not untrusted email
+        // content, so it must not disable unrelated tools.
+        let transcript = vec![
+            Message::new(Role::User, "what labels do I have?"),
+            Message::new_tool_call_request(vec![tool_call("gmail_list_labels", "call_1")]),
+            Message::new_tool_call_response("INBOX, WORK", "call_1"),
+            Message::new_tool_call_request(vec![tool_call("create_loop", "call_2")]),
+        ];
+        let action = mw.before_tool_calls(&transcript).await;
+        assert!(
+            matches!(action, MiddlewareAction::Continue),
+            "Expected Continue for create_loop after gmail_list_labels, got {action:?}",
+        );
+    }
+
+    #[tokio::test]
+    async fn test_security_allows_notify_after_email() {
+        let mw = ToolSecurityMiddleware::default();
+        // notify is not guarded: the notification URL is fixed by the
+        // server, so email content cannot redirect the user elsewhere.
         let transcript = vec![
             Message::new(Role::User, "check inbox"),
             Message::new_tool_call_request(vec![FunctionCall {
@@ -939,8 +1078,33 @@ mod tests {
         ];
         let action = mw.before_tool_calls(&transcript).await;
         assert!(
-            matches!(action, MiddlewareAction::RequestApproval { .. }),
-            "Expected RequestApproval for notify after email, got {action:?}",
+            matches!(action, MiddlewareAction::Continue),
+            "Expected Continue for notify after email, got {action:?}",
+        );
+    }
+
+    #[tokio::test]
+    async fn test_security_allows_notify_after_view_website() {
+        let mw = ToolSecurityMiddleware::default();
+        // notify is not guarded at all, so viewing a page must not
+        // block it.
+        let transcript = vec![
+            Message::new(Role::User, "watch this page"),
+            Message::new_tool_call_request(vec![view_website_call("call_1")]),
+            Message::new_tool_call_response("page content", "call_1"),
+            Message::new_tool_call_request(vec![FunctionCall {
+                function: crate::openai::FunctionCallFn {
+                    name: "notify".into(),
+                    arguments: r#"{"message":"page changed"}"#.into(),
+                },
+                id: "call_2".into(),
+                r#type: "function".into(),
+            }]),
+        ];
+        let action = mw.before_tool_calls(&transcript).await;
+        assert!(
+            matches!(action, MiddlewareAction::Continue),
+            "Expected Continue for notify after view_website, got {action:?}",
         );
     }
 
@@ -998,11 +1162,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_security_rejects_delete_loop_after_search_notes() {
+    async fn test_security_rejects_delete_loop_after_search() {
         let mw = ToolSecurityMiddleware::default();
         let transcript = vec![
             Message::new(Role::User, "find my notes"),
-            Message::new_tool_call_request(vec![search_notes_call("call_1")]),
+            Message::new_tool_call_request(vec![search_call("call_1")]),
             Message::new_tool_call_response("notes result", "call_1"),
             Message::new_tool_call_request(vec![loop_call("delete_loop", "call_2")]),
         ];
