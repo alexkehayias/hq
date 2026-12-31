@@ -303,8 +303,8 @@ impl Chat {
     /// Returns one [`CallPlan`] per call. Without a handler, an approval
     /// request denies every call, keeping the pre-approval behavior.
     async fn resolve_approval(
-        action: MiddlewareAction,
         approval: Option<&dyn ToolApprovalHandler>,
+        action: MiddlewareAction,
         calls: &[FunctionCall],
     ) -> Result<Vec<CallPlan>> {
         let (reason, rejections) = match action {
@@ -314,9 +314,9 @@ impl Chat {
             MiddlewareAction::StopWithError(err) => return Err(err),
             MiddlewareAction::Reject(rejections) => {
                 return Ok(Self::rejection_plan(
-                    calls,
                     &rejections,
                     "Tool call not executed: rejected by middleware.",
+                    calls,
                 ));
             }
             MiddlewareAction::RequestApproval { reason, rejections } => (reason, rejections),
@@ -341,9 +341,9 @@ impl Chat {
                     CallPlan::Run
                 } else {
                     CallPlan::Reject(Self::rejection_for_call(
-                        call,
                         &rejections,
                         "Tool call not executed: the user denied permission for this tool call.",
+                        call,
                     ))
                 }
             })
@@ -353,17 +353,17 @@ impl Chat {
     /// Build a plan that rejects every call, using `rejections` when a
     /// middleware supplied a message for that call and `fallback` otherwise.
     fn rejection_plan(
-        calls: &[FunctionCall],
         rejections: &[Message],
         fallback: &str,
+        calls: &[FunctionCall],
     ) -> Vec<CallPlan> {
         calls
             .iter()
-            .map(|call| CallPlan::Reject(Self::rejection_for_call(call, rejections, fallback)))
+            .map(|call| CallPlan::Reject(Self::rejection_for_call(rejections, fallback, call)))
             .collect()
     }
 
-    fn rejection_for_call(call: &FunctionCall, rejections: &[Message], fallback: &str) -> Message {
+    fn rejection_for_call(rejections: &[Message], fallback: &str, call: &FunctionCall) -> Message {
         rejections
             .iter()
             .find(|msg| msg.tool_call_id() == Some(call.id.as_str()))
@@ -375,8 +375,8 @@ impl Chat {
     /// replacements) with rejection messages in the original call order.
     async fn execute_plan(
         workspace_path: Option<&Path>,
-        tools: &Option<Vec<BoxedToolCall>>,
         middleware: &[Box<dyn ToolCallMiddleware>],
+        tools: &Option<Vec<BoxedToolCall>>,
         calls: &[FunctionCall],
         plan: Vec<CallPlan>,
     ) -> Result<Vec<Message>> {
@@ -463,9 +463,9 @@ impl Chat {
             // Run middleware before executing tool calls. A request for
             // approval pauses here until the user answers.
             let action = Self::run_middleware(middleware, &updated_history).await;
-            let plan = Self::resolve_approval(action, approval, &calls).await?;
+            let plan = Self::resolve_approval(approval, action, &calls).await?;
             let final_msgs =
-                Self::execute_plan(workspace_path, tools, middleware, &calls, plan).await?;
+                Self::execute_plan(workspace_path, middleware, tools, &calls, plan).await?;
             for m in final_msgs {
                 messages.push(m.clone());
                 updated_history.push(m);
@@ -530,9 +530,9 @@ impl Chat {
             // Run middleware before executing tool calls. A request for
             // approval pauses here until the user answers.
             let action = Self::run_middleware(middleware, &updated_history).await;
-            let plan = Self::resolve_approval(action, approval, &calls).await?;
+            let plan = Self::resolve_approval(approval, action, &calls).await?;
             let final_msgs =
-                Self::execute_plan(workspace_path, tools, middleware, &calls, plan).await?;
+                Self::execute_plan(workspace_path, middleware, tools, &calls, plan).await?;
             for m in final_msgs {
                 messages.push(m.clone());
                 updated_history.push(m);
@@ -2567,7 +2567,7 @@ data: [DONE]
         ];
         let rejections = vec![Message::new_tool_call_response("blocked", "call_a")];
 
-        let plan = Chat::rejection_plan(&calls, &rejections, "denied");
+        let plan = Chat::rejection_plan(&rejections, "denied", &calls);
         assert_eq!(plan.len(), 2);
         let messages: Vec<Message> = plan
             .into_iter()
@@ -2619,7 +2619,7 @@ data: [DONE]
             }
         }
 
-        let plan = Chat::resolve_approval(action, Some(&MixedHandler), &calls)
+        let plan = Chat::resolve_approval(Some(&MixedHandler), action, &calls)
             .await
             .expect("resolve approval");
         assert_eq!(plan.len(), 2);
@@ -2655,7 +2655,7 @@ data: [DONE]
             CallPlan::Reject(Message::new_tool_call_response("denied", "call_b")),
         ];
 
-        let messages = Chat::execute_plan(None, &tools, &[], &calls, plan)
+        let messages = Chat::execute_plan(None, &[], &tools, &calls, plan)
             .await
             .expect("execute plan");
         assert_eq!(messages.len(), 2);
