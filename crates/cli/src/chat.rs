@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::io::{self, Write};
 
 use anyhow::Result;
+use async_trait::async_trait;
 use rustyline::DefaultEditor;
 use rustyline::error::ReadlineError;
 
@@ -20,7 +21,7 @@ use hq::openai::{BoxedToolCall, Message, Role};
 /// middleware flagged instead of hard-rejecting them.
 struct StdinApprovalHandler;
 
-#[async_trait::async_trait]
+#[async_trait]
 impl ToolApprovalHandler for StdinApprovalHandler {
     async fn request_approval(&self, request: ToolApprovalRequest) -> ToolApproval {
         println!("\nApproval required: {}", request.reason);
