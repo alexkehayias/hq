@@ -21,13 +21,11 @@ async fn get_metrics(
     // Default to last 30 days if not specified
     let limit_days = params.limit_days.unwrap_or(30);
 
-    // Select which metric to aggregate. "sessions" counts chat sessions
-    // created per day, "tool_calls" counts tool invocations per tool per day,
-    // and anything else defaults to token buckets.
-    let metric = params.metric.unwrap_or_else(|| "tokens".to_string());
+    // Select which metric to aggregate.
+    let metric = params.metric;
 
-    let results = match metric.as_str() {
-        "sessions" => {
+    let results = match metric {
+        public::Metric::Sessions => {
             db.call(move |conn| {
                 let mut stmt = conn.prepare(
                     r#"
@@ -59,7 +57,7 @@ async fn get_metrics(
             })
             .await?
         }
-        "tool_calls" => {
+        public::Metric::ToolCalls => {
             // Count tool calls per tool per day directly from the stored
             // message JSON. There is no rollup table: the scan takes a few
             // hundred milliseconds over the full production history and the
@@ -99,7 +97,7 @@ async fn get_metrics(
             })
             .await?
         }
-        _ => {
+        public::Metric::Tokens => {
             // Aggregate token buckets by calendar day. Legacy rows (migrated
             // from the pre-bucket schema) have 0 in all bucket columns so they
             // don't contribute to the new aggregations; their name/value stay
