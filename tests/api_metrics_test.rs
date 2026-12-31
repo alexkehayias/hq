@@ -11,7 +11,7 @@ mod tests {
     use serial_test::serial;
     use tower::util::ServiceExt;
 
-    use crate::test_utils::{body_to_string, test_app};
+    use crate::test_utils::{body_to_string, test_app, test_app_with_state};
 
     /// Tests getting metrics returns empty array initially
     #[tokio::test]
@@ -177,6 +177,60 @@ mod tests {
         assert!(body.contains("\"events\""));
         // Session counts are returned in the generic `value` field
         assert!(body.contains("\"value\""));
+    }
+
+    /// Tests getting tool call counts per tool per day
+    #[tokio::test]
+    #[serial]
+    async fn it_gets_tool_call_metrics() {
+        use hq::ai::chat::db::{get_or_create_session, insert_chat_message};
+        use hq::ai::chat::models::SessionMode;
+        use hq::openai::{FunctionCall, FunctionCallFn, Message};
+
+        let (app, state) = test_app_with_state().await;
+        let db = state.db.clone();
+
+        get_or_create_session(&db, "tools-session", &[], SessionMode::Chat)
+            .await
+            .unwrap();
+        let msg = Message::new_tool_call_request(vec![
+            FunctionCall {
+                function: FunctionCallFn {
+                    arguments: "{}".to_string(),
+                    name: "bash".to_string(),
+                },
+                id: "call_1".to_string(),
+                r#type: "function".to_string(),
+            },
+            FunctionCall {
+                function: FunctionCallFn {
+                    arguments: "{}".to_string(),
+                    name: "search_notes".to_string(),
+                },
+                id: "call_2".to_string(),
+                r#type: "function".to_string(),
+            },
+        ]);
+        insert_chat_message(&db, "tools-session", &msg)
+            .await
+            .unwrap();
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/metrics?metric=tool_calls")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = body_to_string(response.into_body()).await;
+        assert!(body.contains("\"tool\":\"bash\""), "{body}");
+        assert!(body.contains("\"tool\":\"search_notes\""), "{body}");
+        assert!(body.contains("\"value\":1"), "{body}");
     }
 
     /// Tests that the metrics route rejects POST (ingestion lives on the webhook)
