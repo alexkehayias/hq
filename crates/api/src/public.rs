@@ -51,10 +51,6 @@ pub mod channels {
     pub use crate::routes::channels::public::*;
 }
 
-pub mod email {
-    pub use crate::routes::email::public::*;
-}
-
 pub mod files {
     pub use crate::routes::files::public::*;
 }

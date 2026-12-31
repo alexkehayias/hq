@@ -240,7 +240,6 @@ latest schema.
 Routes built with Axum:
 - `/api/chat` - chat sessions and streaming completions
 - `/api/notes` - note CRUD and search
-- `/api/email` - Gmail integration
 - `/api/calendar` - Google Calendar access
 - `/api/kv` - key-value store
 - `/api/push` - web push notification subscriptions

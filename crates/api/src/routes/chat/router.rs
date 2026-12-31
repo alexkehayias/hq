@@ -37,9 +37,9 @@ use hq::ai::chat::{
 };
 use hq::ai::tools::{
     BashTool, CalendarTool, CodeModeTool, CreateChannelTool, CreateLoopTool, DateTimeTool,
-    DecisionTool, DeleteLoopTool, EmailSearchTool, EmailUnreadTool, EmitChannelTool, ListLoopsTool,
-    MermaidTool, NotifyTool, PythonTool, SearchTool, SubagentTool, Tool, ToolConfig, WebSearchTool,
-    WebsiteViewTool, run_in_sandbox,
+    DecisionTool, DeleteLoopTool, EmitChannelTool, ListLoopsTool, MermaidTool, NotifyTool,
+    PythonTool, SearchTool, SubagentTool, Tool, ToolConfig, WebSearchTool, WebsiteViewTool,
+    run_in_sandbox,
 };
 use hq::anthropic::claude::{ClaudeCodeSession, Delta, StreamEvent};
 use hq::channels::prompt::system_prompt_section;
@@ -286,8 +286,6 @@ async fn chat_handler(
     let (
         search_tool,
         web_search_tool,
-        email_unread_tool,
-        email_search_tool,
         calendar_tool,
         website_view_tool,
         datetime_tool,
@@ -364,8 +362,6 @@ async fn chat_handler(
         (
             SearchTool::new(db.clone(), index_path),
             WebSearchTool::new(note_search_api_url),
-            EmailUnreadTool::new(note_search_api_url),
-            EmailSearchTool::new(note_search_api_url),
             CalendarTool::new(db.clone(), note_search_api_url),
             WebsiteViewTool::new(),
             DateTimeTool::new(),
@@ -394,8 +390,6 @@ async fn chat_handler(
     let mut all_tools: Vec<BoxedToolCall> = vec![
         Box::new(search_tool),
         Box::new(web_search_tool),
-        Box::new(email_unread_tool),
-        Box::new(email_search_tool),
         Box::new(calendar_tool),
         Box::new(website_view_tool),
         Box::new(datetime_tool),
