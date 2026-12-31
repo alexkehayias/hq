@@ -1173,9 +1173,12 @@ document.addEventListener('DOMContentLoaded', () => {
     if (parsed.type === 'approval_resolved') {
       const prompt = approvalPrompts.get(parsed.id);
       if (prompt) {
+        const values = Object.values(parsed.decisions || {});
+        const allApproved = values.length > 0 && values.every(Boolean);
+        const allDenied = values.every((value) => !value);
         prompt.setAttribute(
           'resolved',
-          parsed.approved ? 'approved' : 'denied',
+          allApproved ? 'approved' : allDenied ? 'denied' : 'mixed',
         );
         approvalPrompts.delete(parsed.id);
       }

@@ -42,6 +42,13 @@ struct CompletionCall<'a> {
     transcript: &'a Transcript,
 }
 
+/// What to do with one call in a pending tool-call batch after middleware
+/// and any user approval.
+enum CallPlan {
+    Run,
+    Reject(Message),
+}
+
 /// The core abstraction around interacting with an LLM in a chat
 /// completion style using an OpenAI compatible API.
 ///
@@ -291,19 +298,31 @@ impl Chat {
         MiddlewareAction::Continue
     }
 
-    /// Resolve a middleware approval request by asking the user. Returns
-    /// `Continue` when approved and the middleware's rejection otherwise,
-    /// which keeps the pre-approval behavior when no handler is configured.
+    /// Resolve middleware for a pending batch, asking the user when needed.
+    ///
+    /// Returns one [`CallPlan`] per call. Without a handler, an approval
+    /// request denies every call, keeping the pre-approval behavior.
     async fn resolve_approval(
         action: MiddlewareAction,
         approval: Option<&dyn ToolApprovalHandler>,
         calls: &[FunctionCall],
-    ) -> MiddlewareAction {
-        let MiddlewareAction::RequestApproval { reason, rejections } = action else {
-            return action;
+    ) -> Result<Vec<CallPlan>> {
+        let (reason, rejections) = match action {
+            MiddlewareAction::Continue => {
+                return Ok((0..calls.len()).map(|_| CallPlan::Run).collect());
+            }
+            MiddlewareAction::StopWithError(err) => return Err(err),
+            MiddlewareAction::Reject(rejections) => {
+                return Ok(Self::rejection_plan(
+                    calls,
+                    &rejections,
+                    "Tool call not executed: rejected by middleware.",
+                ));
+            }
+            MiddlewareAction::RequestApproval { reason, rejections } => (reason, rejections),
         };
 
-        let approved = match approval {
+        let approval = match approval {
             Some(handler) => {
                 handler
                     .request_approval(ToolApprovalRequest {
@@ -311,39 +330,97 @@ impl Chat {
                         reason,
                     })
                     .await
-                    == ToolApproval::Approve
             }
-            None => false,
+            None => ToolApproval::deny_all(calls),
         };
 
-        if approved {
-            MiddlewareAction::Continue
-        } else {
-            MiddlewareAction::Reject(Self::denial_messages(calls, rejections))
-        }
-    }
-
-    /// Build one response per pending tool call for a denied batch.
-    ///
-    /// Middleware only rejects the calls its rules matched, but none of the
-    /// batch ran, so the others still need a response or the next request is
-    /// malformed.
-    fn denial_messages(calls: &[FunctionCall], rejections: Vec<Message>) -> Vec<Message> {
-        calls
+        Ok(calls
             .iter()
             .map(|call| {
-                rejections
-                    .iter()
-                    .find(|msg| msg.tool_call_id() == Some(call.id.as_str()))
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        Message::new_tool_call_response(
-                            "Tool call not executed: the user denied permission for this batch.",
-                            &call.id,
-                        )
-                    })
+                if approval.is_approved(&call.id) {
+                    CallPlan::Run
+                } else {
+                    CallPlan::Reject(Self::rejection_for_call(
+                        call,
+                        &rejections,
+                        "Tool call not executed: the user denied permission for this tool call.",
+                    ))
+                }
             })
+            .collect())
+    }
+
+    /// Build a plan that rejects every call, using `rejections` when a
+    /// middleware supplied a message for that call and `fallback` otherwise.
+    fn rejection_plan(
+        calls: &[FunctionCall],
+        rejections: &[Message],
+        fallback: &str,
+    ) -> Vec<CallPlan> {
+        calls
+            .iter()
+            .map(|call| CallPlan::Reject(Self::rejection_for_call(call, rejections, fallback)))
             .collect()
+    }
+
+    fn rejection_for_call(call: &FunctionCall, rejections: &[Message], fallback: &str) -> Message {
+        rejections
+            .iter()
+            .find(|msg| msg.tool_call_id() == Some(call.id.as_str()))
+            .cloned()
+            .unwrap_or_else(|| Message::new_tool_call_response(fallback, &call.id))
+    }
+
+    /// Execute the approved calls and merge their results (or after-middleware
+    /// replacements) with rejection messages in the original call order.
+    async fn execute_plan(
+        workspace_path: Option<&Path>,
+        tools: &Option<Vec<BoxedToolCall>>,
+        middleware: &[Box<dyn ToolCallMiddleware>],
+        calls: &[FunctionCall],
+        plan: Vec<CallPlan>,
+    ) -> Result<Vec<Message>> {
+        let approved_calls: Vec<FunctionCall> = calls
+            .iter()
+            .zip(plan.iter())
+            .filter(|(_, decision)| matches!(decision, CallPlan::Run))
+            .map(|(call, _)| call.clone())
+            .collect();
+
+        let approved_results = if approved_calls.is_empty() {
+            Vec::new()
+        } else {
+            let results = match tools.as_deref() {
+                Some(tools) => {
+                    Self::handle_tool_calls(workspace_path, tools, &approved_calls).await?
+                }
+                None => approved_calls
+                    .iter()
+                    .map(|call| Message::new_tool_call_response(NO_TOOLS_MSG, &call.id))
+                    .collect(),
+            };
+            // Approval is only meaningful before tools run; after-hooks that
+            // return it pass results through.
+            match Self::run_after_middleware(middleware, &approved_calls, &results).await {
+                MiddlewareAction::Continue | MiddlewareAction::RequestApproval { .. } => results,
+                MiddlewareAction::Reject(replacements) => replacements,
+                MiddlewareAction::StopWithError(err) => return Err(err),
+            }
+        };
+
+        let mut approved_results = approved_results.into_iter();
+        let mut final_msgs = Vec::with_capacity(calls.len());
+        for decision in plan {
+            match decision {
+                CallPlan::Run => final_msgs.push(
+                    approved_results
+                        .next()
+                        .expect("one result per approved call"),
+                ),
+                CallPlan::Reject(msg) => final_msgs.push(msg),
+            }
+        }
+        Ok(final_msgs)
     }
 
     /// Runs the next turn in chat by passing a transcript to the LLM for
@@ -386,52 +463,12 @@ impl Chat {
             // Run middleware before executing tool calls. A request for
             // approval pauses here until the user answers.
             let action = Self::run_middleware(middleware, &updated_history).await;
-            match Self::resolve_approval(action, approval, &calls).await {
-                MiddlewareAction::Continue => {
-                    let tool_call_msgs = match tools.as_deref() {
-                        Some(tools) => {
-                            Self::handle_tool_calls(workspace_path, tools, &calls).await?
-                        }
-                        None => calls
-                            .iter()
-                            .map(|call| Message::new_tool_call_response(NO_TOOLS_MSG, &call.id))
-                            .collect(),
-                    };
-                    // Run after_tool_calls middleware and substitute
-                    // rejection messages for any results that contain
-                    // invisible characters (or other issues middleware
-                    // catches). Substitutions are inserted in place of
-                    // the actual results.
-                    let final_msgs =
-                        match Self::run_after_middleware(middleware, &calls, &tool_call_msgs).await
-                        {
-                            // Approval is only meaningful before tools run;
-                            // after-hooks that return it pass results through.
-                            MiddlewareAction::Continue
-                            | MiddlewareAction::RequestApproval { .. } => tool_call_msgs,
-                            MiddlewareAction::Reject(replacements) => replacements,
-                            MiddlewareAction::StopWithError(err) => return Err(err),
-                        };
-                    for m in final_msgs.into_iter() {
-                        messages.push(m.clone());
-                        updated_history.push(m);
-                    }
-                }
-                MiddlewareAction::StopWithError(err) => {
-                    return Err(err);
-                }
-                // `resolve_approval` consumes `RequestApproval`; a stray one
-                // here is treated as a denial.
-                MiddlewareAction::Reject(rejection_msgs)
-                | MiddlewareAction::RequestApproval {
-                    rejections: rejection_msgs,
-                    ..
-                } => {
-                    for m in rejection_msgs {
-                        messages.push(m.clone());
-                        updated_history.push(m);
-                    }
-                }
+            let plan = Self::resolve_approval(action, approval, &calls).await?;
+            let final_msgs =
+                Self::execute_plan(workspace_path, tools, middleware, &calls, plan).await?;
+            for m in final_msgs {
+                messages.push(m.clone());
+                updated_history.push(m);
             }
 
             // Provide the results of the tool calls (or rejections) back
@@ -493,52 +530,12 @@ impl Chat {
             // Run middleware before executing tool calls. A request for
             // approval pauses here until the user answers.
             let action = Self::run_middleware(middleware, &updated_history).await;
-            match Self::resolve_approval(action, approval, &calls).await {
-                MiddlewareAction::Continue => {
-                    // TODO: Update this to be streaming
-                    let tool_call_msgs = match tools.as_deref() {
-                        Some(tools) => {
-                            Self::handle_tool_calls(workspace_path, tools, &calls).await?
-                        }
-                        None => calls
-                            .iter()
-                            .map(|call| Message::new_tool_call_response(NO_TOOLS_MSG, &call.id))
-                            .collect(),
-                    };
-                    // Run after_tool_calls middleware and substitute
-                    // rejection messages for results that contain
-                    // invisible characters (or other issues middleware
-                    // catches). Same as the non-streaming path.
-                    let final_msgs =
-                        match Self::run_after_middleware(middleware, &calls, &tool_call_msgs).await
-                        {
-                            // Approval is only meaningful before tools run;
-                            // after-hooks that return it pass results through.
-                            MiddlewareAction::Continue
-                            | MiddlewareAction::RequestApproval { .. } => tool_call_msgs,
-                            MiddlewareAction::Reject(replacements) => replacements,
-                            MiddlewareAction::StopWithError(err) => return Err(err),
-                        };
-                    for m in final_msgs.into_iter() {
-                        messages.push(m.clone());
-                        updated_history.push(m);
-                    }
-                }
-                MiddlewareAction::StopWithError(err) => {
-                    return Err(err);
-                }
-                // `resolve_approval` consumes `RequestApproval`; a stray one
-                // here is treated as a denial.
-                MiddlewareAction::Reject(rejection_msgs)
-                | MiddlewareAction::RequestApproval {
-                    rejections: rejection_msgs,
-                    ..
-                } => {
-                    for m in rejection_msgs {
-                        messages.push(m.clone());
-                        updated_history.push(m);
-                    }
-                }
+            let plan = Self::resolve_approval(action, approval, &calls).await?;
+            let final_msgs =
+                Self::execute_plan(workspace_path, tools, middleware, &calls, plan).await?;
+            for m in final_msgs {
+                messages.push(m.clone());
+                updated_history.push(m);
             }
 
             // Provide the results of the tool calls (or rejections) back
@@ -752,6 +749,7 @@ mod tests {
     use super::*;
     use crate::ai::chat::InfiniteLoopDetector;
     use crate::openai::{Message, Role};
+    use std::collections::HashMap;
     use tokio::sync::mpsc;
 
     #[test]
@@ -2423,16 +2421,16 @@ data: [DONE]
     struct ApproveHandler;
     #[async_trait::async_trait]
     impl ToolApprovalHandler for ApproveHandler {
-        async fn request_approval(&self, _request: ToolApprovalRequest) -> ToolApproval {
-            ToolApproval::Approve
+        async fn request_approval(&self, request: ToolApprovalRequest) -> ToolApproval {
+            ToolApproval::approve_all(&request.tool_calls)
         }
     }
 
     struct DenyHandler;
     #[async_trait::async_trait]
     impl ToolApprovalHandler for DenyHandler {
-        async fn request_approval(&self, _request: ToolApprovalRequest) -> ToolApproval {
-            ToolApproval::Deny
+        async fn request_approval(&self, request: ToolApprovalRequest) -> ToolApproval {
+            ToolApproval::deny_all(&request.tool_calls)
         }
     }
 
@@ -2548,7 +2546,7 @@ data: [DONE]
     }
 
     #[test]
-    fn test_denial_messages_cover_unmatched_calls() {
+    fn test_rejection_plan_covers_unmatched_calls() {
         let calls = vec![
             FunctionCall {
                 function: FunctionCallFn {
@@ -2569,16 +2567,101 @@ data: [DONE]
         ];
         let rejections = vec![Message::new_tool_call_response("blocked", "call_a")];
 
-        let messages = Chat::denial_messages(&calls, rejections);
-        assert_eq!(messages.len(), 2);
+        let plan = Chat::rejection_plan(&calls, &rejections, "denied");
+        assert_eq!(plan.len(), 2);
+        let messages: Vec<Message> = plan
+            .into_iter()
+            .map(|decision| match decision {
+                CallPlan::Reject(msg) => msg,
+                CallPlan::Run => panic!("expected rejection"),
+            })
+            .collect();
         assert_eq!(messages[0].tool_call_id(), Some("call_a"));
         assert_eq!(messages[0].text(), Some("blocked"));
         assert_eq!(messages[1].tool_call_id(), Some("call_b"));
-        assert!(
-            messages[1]
-                .text()
-                .unwrap()
-                .contains("denied permission for this batch"),
-        );
+        assert_eq!(messages[1].text(), Some("denied"));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_approval_mixed_decisions() {
+        let calls = vec![
+            FunctionCall {
+                function: FunctionCallFn {
+                    name: "first".into(),
+                    arguments: "{}".into(),
+                },
+                id: "call_a".into(),
+                r#type: "function".into(),
+            },
+            FunctionCall {
+                function: FunctionCallFn {
+                    name: "second".into(),
+                    arguments: "{}".into(),
+                },
+                id: "call_b".into(),
+                r#type: "function".into(),
+            },
+        ];
+        let rejections = vec![Message::new_tool_call_response("blocked", "call_a")];
+        let action = MiddlewareAction::RequestApproval {
+            reason: "test".to_string(),
+            rejections,
+        };
+
+        struct MixedHandler;
+        #[async_trait::async_trait]
+        impl ToolApprovalHandler for MixedHandler {
+            async fn request_approval(&self, _request: ToolApprovalRequest) -> ToolApproval {
+                ToolApproval::new(HashMap::from([
+                    ("call_a".to_string(), false),
+                    ("call_b".to_string(), true),
+                ]))
+            }
+        }
+
+        let plan = Chat::resolve_approval(action, Some(&MixedHandler), &calls)
+            .await
+            .expect("resolve approval");
+        assert_eq!(plan.len(), 2);
+        assert!(matches!(plan[0], CallPlan::Reject(_)));
+        assert!(matches!(plan[1], CallPlan::Run));
+    }
+
+    #[tokio::test]
+    async fn test_execute_plan_runs_only_approved_calls() {
+        let calls = vec![
+            FunctionCall {
+                function: FunctionCallFn {
+                    name: "mock_tool".into(),
+                    arguments: "{}".into(),
+                },
+                id: "call_a".into(),
+                r#type: "function".into(),
+            },
+            FunctionCall {
+                function: FunctionCallFn {
+                    name: "mock_tool".into(),
+                    arguments: "{}".into(),
+                },
+                id: "call_b".into(),
+                r#type: "function".into(),
+            },
+        ];
+        let tools = Some(vec![
+            Box::new(ApprovalMockTool) as crate::openai::BoxedToolCall
+        ]);
+        let plan = vec![
+            CallPlan::Run,
+            CallPlan::Reject(Message::new_tool_call_response("denied", "call_b")),
+        ];
+
+        let messages = Chat::execute_plan(None, &tools, &[], &calls, plan)
+            .await
+            .expect("execute plan");
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].tool_call_id(), Some("call_a"));
+        assert_eq!(messages[0].text(), Some("tool ran"));
+        assert_eq!(messages[1].tool_call_id(), Some("call_b"));
+        assert_eq!(messages[1].text(), Some("denied"));
     }
 }

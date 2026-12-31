@@ -18,10 +18,12 @@ pub enum MiddlewareAction {
     Reject(Vec<Message>),
     /// Ask the user to approve the pending tool calls before they run.
     ///
-    /// The chat loop pauses until a [`ToolApprovalHandler`] answers. If the
-    /// user approves, the calls execute as if the middleware had returned
-    /// [`Continue`]; if they deny — or no handler is configured — the
-    /// `rejections` are inserted into the transcript like [`Reject`].
+    /// The chat loop pauses until a [`ToolApprovalHandler`] answers. Each call
+    /// is approved or denied individually: approved calls execute as if the
+    /// middleware had returned [`Continue`], while denied calls — or all calls
+    /// when no handler is configured — get the matching message from
+    /// `rejections` (or a generic denial) inserted into the transcript like
+    /// [`Reject`].
     ///
     /// [`ToolApprovalHandler`]: super::approval::ToolApprovalHandler
     /// [`Continue`]: MiddlewareAction::Continue

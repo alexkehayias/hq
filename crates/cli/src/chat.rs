@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::{self, Write};
 
 use anyhow::Result;
@@ -24,24 +25,25 @@ struct StdinApprovalHandler;
 impl ToolApprovalHandler for StdinApprovalHandler {
     async fn request_approval(&self, request: ToolApprovalRequest) -> ToolApproval {
         println!("\nApproval required: {}", request.reason);
+        let mut decisions = HashMap::new();
         for call in &request.tool_calls {
             println!("  {} {}", call.function.name, call.function.arguments);
-        }
-        print!("Run these tool calls? [y/N] ");
-        let _ = io::stdout().flush();
+            print!("Run this tool call? [y/N] ");
+            let _ = io::stdout().flush();
 
-        let answer = tokio::task::spawn_blocking(|| {
-            let mut line = String::new();
-            io::stdin().read_line(&mut line).map(|_| line)
-        })
-        .await;
+            let answer = tokio::task::spawn_blocking(|| {
+                let mut line = String::new();
+                io::stdin().read_line(&mut line).map(|_| line)
+            })
+            .await;
 
-        match answer {
-            Ok(Ok(line)) if matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") => {
-                ToolApproval::Approve
-            }
-            _ => ToolApproval::Deny,
+            let approved = matches!(
+                answer,
+                Ok(Ok(line)) if matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+            );
+            decisions.insert(call.id.clone(), approved);
         }
+        ToolApproval::new(decisions)
     }
 }
 

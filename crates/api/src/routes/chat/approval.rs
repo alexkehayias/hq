@@ -34,6 +34,15 @@ pub struct PendingApproval {
     responder: oneshot::Sender<ToolApproval>,
 }
 
+/// Map the resolved decisions for `tool_calls` to the wire shape.
+fn decision_map(request: &ToolApprovalRequest, decision: &ToolApproval) -> HashMap<String, bool> {
+    request
+        .tool_calls
+        .iter()
+        .map(|call| (call.id.clone(), decision.is_approved(&call.id)))
+        .collect()
+}
+
 /// In-memory map of approval id -> pending prompt.
 pub type ApprovalRegistry = Arc<Mutex<HashMap<String, PendingApproval>>>;
 
@@ -125,7 +134,9 @@ impl ToolApprovalHandler for ApiApprovalHandler {
             notifier(&request.reason);
         }
 
-        let decision = response.await.unwrap_or(ToolApproval::Deny);
+        let decision = response
+            .await
+            .unwrap_or_else(|_| ToolApproval::deny_all(&request.tool_calls));
 
         // Tell clients replaying the stream that the prompt is settled, so a
         // reload doesn't render a stale prompt.
@@ -133,7 +144,7 @@ impl ToolApprovalHandler for ApiApprovalHandler {
             json!({
                 "type": "approval_resolved",
                 "id": id,
-                "approved": decision == ToolApproval::Approve,
+                "decisions": decision_map(&request, &decision),
             })
             .to_string(),
         );
@@ -158,13 +169,8 @@ pub async fn answer_approval(
         return Ok(StatusCode::NOT_FOUND);
     };
 
-    let decision = if payload.approved {
-        ToolApproval::Approve
-    } else {
-        ToolApproval::Deny
-    };
     // The receiver is gone if the turn already ended; that's harmless.
-    let _ = pending.responder.send(decision);
+    let _ = pending.responder.send(ToolApproval::new(payload.decisions));
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -173,12 +179,25 @@ pub async fn answer_approval(
 mod tests {
     use super::*;
     use crate::routes::chat::stream;
+    use hq::openai::{FunctionCall, FunctionCallFn};
+    use std::collections::HashMap;
     use std::time::Duration;
     use tokio_stream::StreamExt;
 
     fn test_stream() -> Arc<SessionStream> {
         let registry = stream::ChatStreamRegistry::default();
         stream::register(&registry, "session")
+    }
+
+    fn call(id: &str) -> FunctionCall {
+        FunctionCall {
+            function: FunctionCallFn {
+                name: "tool".into(),
+                arguments: "{}".into(),
+            },
+            id: id.into(),
+            r#type: "function".into(),
+        }
     }
 
     #[tokio::test]
@@ -196,7 +215,7 @@ mod tests {
         let turn = tokio::spawn(async move {
             handler
                 .request_approval(ToolApprovalRequest {
-                    tool_calls: Vec::new(),
+                    tool_calls: vec![call("call_a"), call("call_b")],
                     reason: "needs approval".to_string(),
                 })
                 .await
@@ -206,20 +225,26 @@ mod tests {
             serde_json::from_str(&rx.recv().await.expect("request event")).unwrap();
         assert_eq!(request["type"], "approval_request");
         assert_eq!(request["reason"], "needs approval");
+        assert_eq!(request["tool_calls"].as_array().map(Vec::len), Some(2));
 
         let id = request["id"].as_str().expect("approval id").to_string();
         let pending = take_pending(&approvals, "session", &id).expect("pending approval");
+        let decision = ToolApproval::new(HashMap::from([
+            ("call_a".to_string(), true),
+            ("call_b".to_string(), false),
+        ]));
         pending
             .responder
-            .send(ToolApproval::Approve)
+            .send(decision.clone())
             .expect("answer approval");
 
-        assert_eq!(turn.await.expect("turn task"), ToolApproval::Approve);
+        assert_eq!(turn.await.expect("turn task"), decision);
 
         let resolved: serde_json::Value =
             serde_json::from_str(&rx.recv().await.expect("resolved event")).unwrap();
         assert_eq!(resolved["type"], "approval_resolved");
-        assert_eq!(resolved["approved"], true);
+        assert_eq!(resolved["decisions"]["call_a"], true);
+        assert_eq!(resolved["decisions"]["call_b"], false);
     }
 
     #[test]
@@ -263,7 +288,7 @@ mod tests {
         let turn = tokio::spawn(async move {
             handler
                 .request_approval(ToolApprovalRequest {
-                    tool_calls: Vec::new(),
+                    tool_calls: vec![call("call_a")],
                     reason: "needs approval".to_string(),
                 })
                 .await
@@ -277,12 +302,13 @@ mod tests {
             .expect("approval registry poisoned")
             .clear();
 
-        assert_eq!(turn.await.expect("turn task"), ToolApproval::Deny);
+        let decision = turn.await.expect("turn task");
+        assert!(!decision.is_approved("call_a"));
 
         let resolved: serde_json::Value =
             serde_json::from_str(&rx.recv().await.expect("resolved event")).unwrap();
         assert_eq!(resolved["type"], "approval_resolved");
-        assert_eq!(resolved["approved"], false);
+        assert_eq!(resolved["decisions"]["call_a"], false);
     }
 
     #[tokio::test]
@@ -304,7 +330,7 @@ mod tests {
         let turn = tokio::spawn(async move {
             handler
                 .request_approval(ToolApprovalRequest {
-                    tool_calls: Vec::new(),
+                    tool_calls: vec![call("call_a")],
                     reason: "needs approval".to_string(),
                 })
                 .await
@@ -321,9 +347,10 @@ mod tests {
         let pending = take_pending(&approvals, "session", &id).expect("pending approval");
         pending
             .responder
-            .send(ToolApproval::Deny)
+            .send(ToolApproval::deny_all(&[call("call_a")]))
             .expect("answer approval");
-        assert_eq!(turn.await.expect("turn task"), ToolApproval::Deny);
+        let decision = turn.await.expect("turn task");
+        assert!(!decision.is_approved("call_a"));
     }
 
     #[tokio::test]
@@ -351,7 +378,7 @@ mod tests {
         let turn = tokio::spawn(async move {
             handler
                 .request_approval(ToolApprovalRequest {
-                    tool_calls: Vec::new(),
+                    tool_calls: vec![call("call_a")],
                     reason: "needs approval".to_string(),
                 })
                 .await
@@ -365,8 +392,9 @@ mod tests {
         let pending = take_pending(&approvals, "session", &id).expect("pending approval");
         pending
             .responder
-            .send(ToolApproval::Deny)
+            .send(ToolApproval::deny_all(&[call("call_a")]))
             .expect("answer approval");
-        assert_eq!(turn.await.expect("turn task"), ToolApproval::Deny);
+        let decision = turn.await.expect("turn task");
+        assert!(!decision.is_approved("call_a"));
     }
 }
