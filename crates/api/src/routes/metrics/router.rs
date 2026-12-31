@@ -22,7 +22,8 @@ async fn get_metrics(
     let limit_days = params.limit_days.unwrap_or(30);
 
     // Select which metric to aggregate. "sessions" counts chat sessions
-    // created per day; anything else defaults to token buckets.
+    // created per day, "tool_calls" counts tool invocations per tool per day,
+    // and anything else defaults to token buckets.
     let metric = params.metric.unwrap_or_else(|| "tokens".to_string());
 
     let results = match metric.as_str() {
@@ -48,6 +49,47 @@ async fn get_metrics(
                             cache_write: 0,
                             reasoning: None,
                             value: Some(row.get(1)?),
+                            tool: None,
+                        })
+                    })?
+                    .filter_map(Result::ok)
+                    .collect::<Vec<public::MetricEvent>>();
+
+                Ok::<_, rusqlite::Error>(events)
+            })
+            .await?
+        }
+        "tool_calls" => {
+            // Count tool calls per tool per day directly from the stored
+            // message JSON. There is no rollup table: the scan takes a few
+            // hundred milliseconds over the full production history and the
+            // created_at index keeps the default 30-day window fast, while
+            // staying correct when sessions are deleted.
+            db.call(move |conn| {
+                let mut stmt = conn.prepare(
+                    r#"
+                    SELECT DATE(cm.created_at) AS day,
+                           json_extract(tc.value, '$.function.name') AS tool,
+                           COUNT(*)
+                    FROM chat_message cm, json_each(cm.data, '$.tool_calls') tc
+                    WHERE cm.created_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-' || ? || ' days')
+                      AND json_extract(tc.value, '$.function.name') IS NOT NULL
+                    GROUP BY day, tool
+                    ORDER BY day DESC, tool ASC
+                    "#,
+                )?;
+
+                let events = stmt
+                    .query_map([limit_days], |row| {
+                        Ok(public::MetricEvent {
+                            timestamp: row.get(0)?,
+                            input: 0,
+                            output: 0,
+                            cache_read: 0,
+                            cache_write: 0,
+                            reasoning: None,
+                            value: Some(row.get(2)?),
+                            tool: Some(row.get(1)?),
                         })
                     })?
                     .filter_map(Result::ok)
@@ -88,6 +130,7 @@ async fn get_metrics(
                             cache_write: row.get(4)?,
                             reasoning: row.get(5)?,
                             value: None,
+                            tool: None,
                         })
                     })?
                     .filter_map(Result::ok)

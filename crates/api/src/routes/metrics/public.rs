@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Deserialize)]
 pub struct MetricsQuery {
     pub limit_days: Option<i64>,
-    /// Which metric to return: "tokens" (default) or "sessions".
+    /// Which metric to return: "tokens" (default), "sessions", or
+    /// "tool_calls".
     pub metric: Option<String>,
 }
 
@@ -16,8 +17,9 @@ pub struct MetricsQuery {
 ///
 /// For the "tokens" metric the token buckets are populated (input/output/
 /// cache_read/cache_write/reasoning) and `value` is absent. For other
-/// metrics (e.g. "sessions") `value` holds the aggregate and the token
-/// buckets are zero.
+/// metrics (e.g. "sessions", "tool_calls") `value` holds the aggregate and
+/// the token buckets are zero. For "tool_calls" `tool` names the tool the
+/// count belongs to.
 #[derive(Serialize)]
 pub struct MetricEvent {
     pub timestamp: String,
@@ -29,6 +31,8 @@ pub struct MetricEvent {
     pub reasoning: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
 }
 
 /// Response containing metric events
