@@ -6,8 +6,7 @@ use hq::ai::chat::{
     ChatBuilder, InfiniteLoopDetector, InvisibleCharFilter, ToolSecurityMiddleware,
 };
 use hq::ai::tools::{
-    CalendarTool, DateTimeTool, DecisionTool, EmailUnreadTool, SearchTool, SubagentTool,
-    WebSearchTool,
+    CalendarTool, DateTimeTool, DecisionTool, SearchTool, SubagentTool, WebSearchTool,
 };
 use hq::core::db::async_db;
 use hq::core::markdown_render;
@@ -30,12 +29,6 @@ pub async fn run(
     // Create tools
     let search_tool = SearchTool::new(db.clone(), index_path);
 
-    let email_unread_tool = if let Some(url) = note_search_api_url {
-        EmailUnreadTool::new(url)
-    } else {
-        EmailUnreadTool::default()
-    };
-
     let web_search_tool = if let Some(url) = note_search_api_url {
         WebSearchTool::new(url)
     } else {
@@ -56,7 +49,6 @@ pub async fn run(
     let tools: Vec<BoxedToolCall> = vec![
         Box::new(search_tool),
         Box::new(web_search_tool),
-        Box::new(email_unread_tool),
         Box::new(calendar_tool),
         Box::new(datetime_tool),
         Box::new(decision_tool),
