@@ -197,8 +197,9 @@ impl ToolCallRule {
         ))
     }
 
-    /// Plain-language explanation for the approval prompt. `None` when the
-    /// rule doesn't apply.
+    /// Plain-language explanation for the approval prompt, written in markdown
+    /// so the dialog renders tool names as inline code. `None` when the rule
+    /// doesn't apply.
     pub fn approval_reason(&self, used: &HashSet<String>, target: &str) -> Option<String> {
         if self.target != target {
             return None;
@@ -209,11 +210,11 @@ impl ToolCallRule {
         }
         let triggers = triggering
             .iter()
-            .map(|name| format!("'{name}'"))
+            .map(|name| format!("`{name}`"))
             .collect::<Vec<_>>()
             .join(", ");
         Some(format!(
-            "The assistant wants to use '{target}' after {triggers}. That combination \
+            "The assistant wants to use `{target}` after {triggers}. That combination \
              is blocked by default to guard against untrusted instructions in earlier \
              tool results.",
         ))
@@ -800,11 +801,11 @@ mod tests {
         match action {
             MiddlewareAction::RequestApproval { reason, rejections } => {
                 assert!(
-                    reason.contains("view_website"),
-                    "approval reason should name the blocked tool, got: {reason}",
+                    reason.contains("`view_website`"),
+                    "approval reason should name the blocked tool as inline code, got: {reason}",
                 );
                 assert!(
-                    reason.contains("search_emails") && !reason.contains("get_calendar_events"),
+                    reason.contains("`search_emails`") && !reason.contains("get_calendar_events"),
                     "approval reason should name only the tools that triggered it, got: {reason}",
                 );
                 assert_eq!(rejections.len(), 1);

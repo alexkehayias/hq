@@ -24,7 +24,10 @@ struct StdinApprovalHandler;
 #[async_trait]
 impl ToolApprovalHandler for StdinApprovalHandler {
     async fn request_approval(&self, request: ToolApprovalRequest) -> ToolApproval {
-        println!("\nApproval required: {}", request.reason);
+        print!(
+            "\nApproval required: {}",
+            markdown_render::render_for_stdout(&request.reason)
+        );
         let mut decisions = HashMap::new();
         for call in &request.tool_calls {
             println!("  {} {}", call.function.name, call.function.arguments);
