@@ -106,7 +106,10 @@ impl SessionStream {
                     yield Ok(Event::default().id(event.id.to_string()).data(event.payload));
                 }
                 if done {
-                    yield Ok(Event::default().event("done").data(""));
+                    // The data must be non-empty: the SSE spec says events with
+                    // an empty data buffer are not dispatched, so an EventSource
+                    // would never see `done` and would keep reconnecting.
+                    yield Ok(Event::default().event("done").data("[DONE]"));
                     break;
                 }
                 match rx.recv().await {
@@ -198,6 +201,7 @@ mod tests {
         let events = collect_ids(&stream, 0).await;
         assert_eq!(events.len(), 2); // a, done
         assert!(events[1].contains("done"));
+        assert!(events[1].contains("[DONE]"));
     }
 
     #[tokio::test]
