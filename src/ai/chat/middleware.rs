@@ -16,6 +16,24 @@ pub enum MiddlewareAction {
     /// messages. The chat loop inserts these into the transcript and
     /// continues, allowing the model to recover with a normal response.
     Reject(Vec<Message>),
+    /// Ask the user to approve the pending tool calls before they run.
+    ///
+    /// The chat loop pauses until a [`ToolApprovalHandler`] answers. Each call
+    /// is approved or denied individually: approved calls execute as if the
+    /// middleware had returned [`Continue`], while denied calls — or all calls
+    /// when no handler is configured — get the matching message from
+    /// `rejections` (or a generic denial) inserted into the transcript like
+    /// [`Reject`].
+    ///
+    /// [`ToolApprovalHandler`]: super::approval::ToolApprovalHandler
+    /// [`Continue`]: MiddlewareAction::Continue
+    /// [`Reject`]: MiddlewareAction::Reject
+    RequestApproval {
+        /// Why the calls need approval, shown in the prompt.
+        reason: String,
+        /// One response message per blocked tool call, used on denial.
+        rejections: Vec<Message>,
+    },
 }
 
 /// Middleware that runs around each batch of tool calls.
@@ -150,15 +168,54 @@ impl ToolCallRule {
     /// bridge so nested tool calls enforce the same prompt-injection rules as
     /// top-level ones.
     pub fn rejection(&self, used: &HashSet<String>, target: &str) -> Option<String> {
+        self.block_reason(used, target)
+            .map(|reason| format!("Tool call rejected: {reason}"))
+    }
+
+    /// The tools in `blocked_after` that have already been used.
+    fn triggering_tools<'a>(&'a self, used: &HashSet<String>) -> Vec<&'a str> {
+        self.blocked_after
+            .iter()
+            .map(String::as_str)
+            .filter(|name| used.contains(*name))
+            .collect()
+    }
+
+    /// Why this rule blocks `target`, without the "Tool call rejected"
+    /// framing.
+    pub fn block_reason(&self, used: &HashSet<String>, target: &str) -> Option<String> {
         if self.target != target {
             return None;
         }
-        if !self.blocked_after.iter().any(|name| used.contains(name)) {
+        let triggering = self.triggering_tools(used);
+        if triggering.is_empty() {
             return None;
         }
         Some(format!(
-            "Tool call rejected: '{target}' cannot be called after '{}'.",
-            self.blocked_after.join(", "),
+            "'{target}' cannot be called after '{}'.",
+            triggering.join(", "),
+        ))
+    }
+
+    /// Plain-language explanation for the approval prompt. `None` when the
+    /// rule doesn't apply.
+    pub fn approval_reason(&self, used: &HashSet<String>, target: &str) -> Option<String> {
+        if self.target != target {
+            return None;
+        }
+        let triggering = self.triggering_tools(used);
+        if triggering.is_empty() {
+            return None;
+        }
+        let triggers = triggering
+            .iter()
+            .map(|name| format!("'{name}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(format!(
+            "The assistant wants to use '{target}' after {triggers}. That combination \
+             is blocked by default to guard against untrusted instructions in earlier \
+             tool results.",
         ))
     }
 }
@@ -168,9 +225,10 @@ impl ToolCallRule {
 ///
 /// Each rule describes a tool that should be blocked if certain other
 /// tools have already been called earlier in the session. When a rule
-/// triggers, the pending tool call is rejected with a tool response
-/// message explaining why it was blocked — the chat loop then
-/// continues, giving the model a chance to adapt.
+/// triggers, the pending tool call requires user approval. If the user
+/// denies it (or no approval handler is configured), the call is rejected
+/// with a tool response message explaining why it was blocked and the chat
+/// loop continues, giving the model a chance to adapt.
 ///
 /// Only tool calls from prior assistant messages are considered when
 /// looking up previously used tools, so a request that batches the
@@ -408,14 +466,21 @@ impl ToolCallMiddleware for ToolSecurityMiddleware {
                 continue;
             }
             // Did any of the blocked-after tools appear previously?
-            let Some(msg) = rule.rejection(&prior_tool_names, &rule.target) else {
+            let Some(reason) = rule.approval_reason(&prior_tool_names, &rule.target) else {
                 continue;
             };
+            let rejection_msg = rule
+                .rejection(&prior_tool_names, &rule.target)
+                .expect("a matching approval rule has a rejection message");
             let rejections: Vec<Message> = blocked_pending
                 .iter()
-                .map(|c| Message::new_tool_call_response(&msg, &c.id))
+                .map(|c| Message::new_tool_call_response(&rejection_msg, &c.id))
                 .collect();
-            return MiddlewareAction::Reject(rejections);
+            // Ordering rules guard against indirect prompt injection, so the
+            // user may still want the call to run. Pause for approval rather
+            // than hard-rejecting; non-interactive callers fall back to the
+            // rejection messages.
+            return MiddlewareAction::RequestApproval { reason, rejections };
         }
 
         MiddlewareAction::Continue
@@ -733,16 +798,24 @@ mod tests {
         ];
         let action = mw.before_tool_calls(&transcript).await;
         match action {
-            MiddlewareAction::Reject(msgs) => {
-                assert_eq!(msgs.len(), 1);
-                assert_eq!(*msgs[0].role(), Role::Tool);
-                let content = msgs[0].text().expect("missing content");
+            MiddlewareAction::RequestApproval { reason, rejections } => {
+                assert!(
+                    reason.contains("view_website"),
+                    "approval reason should name the blocked tool, got: {reason}",
+                );
+                assert!(
+                    reason.contains("search_emails") && !reason.contains("get_calendar_events"),
+                    "approval reason should name only the tools that triggered it, got: {reason}",
+                );
+                assert_eq!(rejections.len(), 1);
+                assert_eq!(*rejections[0].role(), Role::Tool);
+                let content = rejections[0].text().expect("missing content");
                 assert!(
                     content.contains("view_website"),
                     "rejection should name the blocked tool, got: {content}",
                 );
             }
-            other => panic!("Expected Reject, got {other:?}"),
+            other => panic!("Expected RequestApproval, got {other:?}"),
         }
     }
 
@@ -813,17 +886,17 @@ mod tests {
         ];
         let action = mw.before_tool_calls(&transcript).await;
         match action {
-            MiddlewareAction::Reject(msgs) => {
+            MiddlewareAction::RequestApproval { rejections, .. } => {
                 // Only one rejection: the view_website call
-                assert_eq!(msgs.len(), 1);
+                assert_eq!(rejections.len(), 1);
                 assert_eq!(
-                    msgs[0].tool_call_id(),
+                    rejections[0].tool_call_id(),
                     Some("call_2"),
                     "expected rejection for call_2, got {:?}",
-                    msgs[0].tool_call_id(),
+                    rejections[0].tool_call_id(),
                 );
             }
-            other => panic!("Expected Reject, got {other:?}"),
+            other => panic!("Expected RequestApproval, got {other:?}"),
         }
     }
 
@@ -857,8 +930,8 @@ mod tests {
         ];
         let action = mw.before_tool_calls(&transcript).await;
         assert!(
-            matches!(action, MiddlewareAction::Reject(_)),
-            "Expected Reject for custom rule, got {action:?}",
+            matches!(action, MiddlewareAction::RequestApproval { .. }),
+            "Expected RequestApproval for custom rule, got {action:?}",
         );
     }
 
@@ -889,8 +962,8 @@ mod tests {
         ];
         let action = mw.before_tool_calls(&transcript).await;
         assert!(
-            matches!(action, MiddlewareAction::Reject(_)),
-            "Expected Reject for save_skill after web_search, got {action:?}",
+            matches!(action, MiddlewareAction::RequestApproval { .. }),
+            "Expected RequestApproval for save_skill after web_search, got {action:?}",
         );
     }
 
@@ -921,8 +994,8 @@ mod tests {
         ];
         let action = mw.before_tool_calls(&transcript).await;
         assert!(
-            matches!(action, MiddlewareAction::Reject(_)),
-            "Expected Reject for create_loop after a Gmail MCP read, got {action:?}",
+            matches!(action, MiddlewareAction::RequestApproval { .. }),
+            "Expected RequestApproval for create_loop after a Gmail MCP read, got {action:?}",
         );
     }
 
@@ -939,8 +1012,8 @@ mod tests {
         ];
         let action = mw.before_tool_calls(&transcript).await;
         assert!(
-            matches!(action, MiddlewareAction::Reject(_)),
-            "Expected Reject for gmail_send_message after a Gmail MCP read, got {action:?}",
+            matches!(action, MiddlewareAction::RequestApproval { .. }),
+            "Expected RequestApproval for gmail_send_message after a Gmail MCP read, got {action:?}",
         );
     }
 
@@ -955,8 +1028,8 @@ mod tests {
         ];
         let action = mw.before_tool_calls(&transcript).await;
         assert!(
-            matches!(action, MiddlewareAction::Reject(_)),
-            "Expected Reject for gmail_create_filter after a Gmail MCP read, got {action:?}",
+            matches!(action, MiddlewareAction::RequestApproval { .. }),
+            "Expected RequestApproval for gmail_create_filter after a Gmail MCP read, got {action:?}",
         );
     }
 
@@ -1083,8 +1156,8 @@ mod tests {
         ];
         let action = mw.before_tool_calls(&transcript).await;
         assert!(
-            matches!(action, MiddlewareAction::Reject(_)),
-            "Expected Reject for create_loop after view_website, got {action:?}",
+            matches!(action, MiddlewareAction::RequestApproval { .. }),
+            "Expected RequestApproval for create_loop after view_website, got {action:?}",
         );
     }
 
@@ -1099,8 +1172,8 @@ mod tests {
         ];
         let action = mw.before_tool_calls(&transcript).await;
         assert!(
-            matches!(action, MiddlewareAction::Reject(_)),
-            "Expected Reject for delete_loop after search, got {action:?}",
+            matches!(action, MiddlewareAction::RequestApproval { .. }),
+            "Expected RequestApproval for delete_loop after search_notes, got {action:?}",
         );
     }
 

@@ -2,6 +2,7 @@ import '/components/hq-file-tree.js';
 import '/components/hq-icon.js';
 import '/components/hq-nav-rail.js';
 import '/components/hq-terminal.js';
+import ApprovalPrompt from './approval-prompt.js';
 import AttachmentBubble from './attachment-bubble.js';
 import MessageBubble from './message-bubble.js';
 
@@ -1129,8 +1130,67 @@ document.addEventListener('DOMContentLoaded', () => {
   // Tracks the active resume stream so a new one replaces any previous.
   let activeResumeStream = null;
 
+  // Approval prompts keyed by approval id, so a later `approval_resolved`
+  // event can settle the prompt that's already on screen.
+  const approvalPrompts = new Map();
+
+  // Assistant bubbles hidden while their approval prompt is on screen.
+  const approvalBubbles = new Map();
+
+  const revealApprovalBubble = (id) => {
+    const bubble = approvalBubbles.get(id);
+    if (!bubble) return;
+    bubble.hidden = false;
+    approvalBubbles.delete(id);
+  };
+
+  // Render approval events. Returns true when the payload was one, so the
+  // caller skips the normal chat-delta handling.
+  const handleApprovalEvent = (parsed, bubble) => {
+    if (parsed.type === 'approval_request') {
+      if (!approvalPrompts.has(parsed.id)) {
+        const prompt = new ApprovalPrompt();
+        prompt.setAttribute('approval-id', parsed.id);
+        prompt.setAttribute('session-id', sessionId);
+        prompt.setAttribute('reason', parsed.reason || '');
+        prompt.setAttribute(
+          'tool-calls',
+          JSON.stringify(parsed.tool_calls || []),
+        );
+        prompt.addEventListener('approval-settled', () =>
+          revealApprovalBubble(parsed.id),
+        );
+        document.getElementById('chat-display').prepend(prompt);
+        approvalPrompts.set(parsed.id, prompt);
+        if (bubble?.isLoading) {
+          bubble.hidden = true;
+          approvalBubbles.set(parsed.id, bubble);
+        }
+        scrollToBottom();
+      }
+      return true;
+    }
+    if (parsed.type === 'approval_resolved') {
+      const prompt = approvalPrompts.get(parsed.id);
+      if (prompt) {
+        const values = Object.values(parsed.decisions || {});
+        const allApproved = values.length > 0 && values.every(Boolean);
+        const allDenied = values.every((value) => !value);
+        prompt.setAttribute(
+          'resolved',
+          allApproved ? 'approved' : allDenied ? 'denied' : 'mixed',
+        );
+        approvalPrompts.delete(parsed.id);
+      }
+      revealApprovalBubble(parsed.id);
+      return true;
+    }
+    return false;
+  };
+
   // Apply a streamed delta to an assistant bubble, accumulating content.
   const applyDelta = (bubble, accum, parsed) => {
+    if (handleApprovalEvent(parsed, bubble)) return;
     const choice = parsed.choices?.[0];
     if (!choice) return;
     const content = choice.delta?.content;
@@ -1220,15 +1280,16 @@ document.addEventListener('DOMContentLoaded', () => {
       filename: attachment.data.filename,
       content_type: attachment.data.content_type,
     }));
+    let sentAttachmentBubble = null;
     if (readyAttachments.length > 0) {
       const files = readyAttachments.map((attachment) => ({
         filename: attachment.data.filename,
         content_type: attachment.data.content_type,
         objectUrl: attachment.objectUrl,
       }));
-      const attachmentBubble = new AttachmentBubble();
-      attachmentBubble.setAttribute('files', JSON.stringify(files));
-      userBubble.after(attachmentBubble);
+      sentAttachmentBubble = new AttachmentBubble();
+      sentAttachmentBubble.setAttribute('files', JSON.stringify(files));
+      userBubble.after(sentAttachmentBubble);
 
       pendingAttachments = pendingAttachments.filter(
         (attachment) => attachment.status !== 'done',
@@ -1259,6 +1320,25 @@ document.addEventListener('DOMContentLoaded', () => {
       body: JSON.stringify(chatRequest),
     })
       .then((response) => {
+        if (!response.ok) {
+          finished = true;
+          return response.text().then((text) => {
+            // The server refused the turn (e.g. an approval prompt is still
+            // pending in this session). Undo the optimistic bubbles and put
+            // the message back in the composer.
+            userBubble.remove();
+            sentAttachmentBubble?.remove();
+            assistantBubble.setAttribute('is-loading', 'false');
+            assistantBubble.updateContent(
+              text || `Request failed (${response.status})`,
+            );
+            if (chatInput.value.trim() === '') chatInput.value = message;
+            autoResize();
+            pendingAttachments = [...pendingAttachments, ...readyAttachments];
+            renderChips();
+            updateSendButtonState();
+          });
+        }
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';

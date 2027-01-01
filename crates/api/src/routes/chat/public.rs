@@ -1,4 +1,6 @@
 //! Public types for the chat API
+use std::collections::HashMap;
+
 use hq::openai::Message;
 use serde::{Deserialize, Serialize};
 
@@ -67,6 +69,14 @@ pub struct ChatTranscriptResponse {
     /// True when a response is currently being generated for this session, so
     /// the client should attach to the resumable stream.
     pub in_progress: bool,
+}
+
+#[derive(Deserialize)]
+pub struct ApprovalAnswer {
+    /// Id from the `approval_request` stream event.
+    pub approval_id: String,
+    /// Per-tool-call decisions keyed by tool call id.
+    pub decisions: HashMap<String, bool>,
 }
 
 #[derive(Deserialize)]

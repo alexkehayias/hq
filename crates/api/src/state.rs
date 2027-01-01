@@ -3,6 +3,7 @@ use std::sync::{Arc, RwLock};
 use serde::Deserialize;
 use tokio_rusqlite::Connection;
 
+use crate::routes::chat::ApprovalRegistry;
 use crate::routes::chat::TerminalRegistry;
 use crate::routes::chat::stream::ChatStreamRegistry;
 use hq::ai::skills::SkillRegistry;
@@ -29,6 +30,9 @@ pub struct AppState {
     // Interactive bashkit shells, keyed by session id, so working directory
     // and shell state persist across terminal commands.
     pub terminals: TerminalRegistry,
+    // Tool-call approval prompts awaiting the user's answer, keyed by approval
+    // id. In-memory only: a restart drops unanswered prompts.
+    pub approvals: ApprovalRegistry,
     // Lazily connected MCP servers whose tools are offered to the agent.
     pub mcp: Arc<McpManager>,
 }
@@ -43,6 +47,7 @@ impl AppState {
             skill_registry: Arc::new(RwLock::new(skill_registry)),
             streams: ChatStreamRegistry::default(),
             terminals: TerminalRegistry::default(),
+            approvals: ApprovalRegistry::default(),
             mcp,
         }
     }

@@ -21,6 +21,7 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use uuid::Uuid;
 
+use super::approval::{self, ApiApprovalHandler};
 use super::db::{chat_session_count, chat_session_list};
 use super::stream::{self, SessionStream};
 use super::terminal::{terminal_cwd_handler, terminal_handler};
@@ -109,6 +110,23 @@ fn sse_from_stream(stream: Arc<SessionStream>, after: u64) -> Response {
                 .interval(Duration::from_millis(100)),
         )
         .into_response()
+}
+
+/// Push a notification to every registered device, pruning subscriptions the
+/// push service reports as gone.
+async fn broadcast_to_all_devices(
+    db: tokio_rusqlite::Connection,
+    vapid_key_path: String,
+    payload: PushNotificationPayload,
+) {
+    let subscriptions = find_all_notification_subscriptions(&db)
+        .await
+        .unwrap_or_default();
+    let failed_subscriptions =
+        broadcast_push_notification(subscriptions, vapid_key_path, payload).await;
+    for sub in failed_subscriptions {
+        let _ = mark_push_subscription_invalid(&db, &sub.endpoint).await;
+    }
 }
 
 /// Attach to a session's in-flight response stream, resuming after the
@@ -273,6 +291,23 @@ async fn chat_handler(
     Json(payload): Json<ChatRequest>,
 ) -> Result<impl IntoResponse, crate::public::ApiError> {
     let session_id = payload.session_id;
+    // Approval prompts are answered through a separate request, so the
+    // registry lives in shared state rather than on the turn.
+    let approvals = state
+        .read()
+        .expect("Unable to read share state")
+        .approvals
+        .clone();
+    // A paused turn's approval prompt is only reachable through its stream,
+    // which a new turn would replace. Keep the session's prompt answerable
+    // before starting another turn.
+    if approval::has_pending_approval(&approvals, &session_id) {
+        return Ok((
+            StatusCode::CONFLICT,
+            "A tool call in this session is awaiting approval. Answer the prompt before sending another message.",
+        )
+            .into_response());
+    }
     let (tx, rx) = mpsc::unbounded_channel::<String>();
     let (disconnect_notifier, disconnect_receiver) = broadcast::channel::<()>(1);
 
@@ -306,6 +341,7 @@ async fn chat_handler(
         vapid_key_path,
         index_dir_path,
         storage_path_owned,
+        notification_url,
         code_mode_tool,
         mermaid_tool,
     ) = {
@@ -382,6 +418,7 @@ async fn chat_handler(
             vapid_key_path.clone(),
             index_path.clone(),
             storage_path.clone(),
+            notification_url.clone(),
             code_mode_tool,
             mermaid_tool,
         )
@@ -808,12 +845,40 @@ async fn chat_handler(
 
     let workspace_path = workspace_root(&storage_path_owned, &workspace_id);
 
+    let approval_stream = Arc::clone(&stream);
+    let approval_db = db.clone();
+    let approval_vapid_key_path = vapid_key_path.clone();
+    let approval_notifier = Box::new(move |reason: &str| {
+        let db = approval_db.clone();
+        let vapid_key_path = approval_vapid_key_path.clone();
+        let notification_url = notification_url.clone();
+        let body = reason.to_string();
+        tokio::spawn(async move {
+            let payload = PushNotificationPayload::new(
+                NotificationType::Alert,
+                "Approval required",
+                &body,
+                Some(notification_url.as_str()),
+                None,
+                None,
+            );
+            broadcast_to_all_devices(db, vapid_key_path, payload).await;
+        });
+    });
+
     let mut chat = ChatBuilder::new(&openai_api_hostname, &openai_api_key, &openai_model)
         .database(&db, Some(&session_id), None)
         .transcript(transcript)
         .workspace_path(&workspace_path)
         .tools(all_tools)
         .streaming(tx.clone())
+        .approval(Box::new(ApiApprovalHandler::new(
+            approvals,
+            approval_stream,
+            Some(approval_notifier),
+            session_id.clone(),
+            tx.clone(),
+        )))
         .middleware(vec![
             Box::new(InfiniteLoopDetector::new(3)),
             Box::new(ToolSecurityMiddleware::default()),
@@ -863,19 +928,8 @@ async fn chat_handler(
                             None,
                             None,
                         );
-                        let subscriptions = find_all_notification_subscriptions(&db_for_notify)
-                            .await
-                            .unwrap();
-                        let failed_subscriptions = broadcast_push_notification(
-                            subscriptions,
-                            vapid_key_path_for_notify,
-                            payload,
-                        )
-                        .await;
-                        for sub in failed_subscriptions {
-                            let _ =
-                                mark_push_subscription_invalid(&db_for_notify, &sub.endpoint).await;
-                        }
+                        broadcast_to_all_devices(db_for_notify, vapid_key_path_for_notify, payload)
+                            .await;
                     });
                 };
             }
@@ -911,6 +965,7 @@ pub fn router() -> Router<SharedState> {
         .route("/", post(chat_handler))
         .route("/{id}", get(chat_session))
         .route("/{id}/stream", get(chat_stream_handler))
+        .route("/{id}/approval", post(approval::answer_approval))
         .route(
             "/{id}/terminal",
             get(terminal_cwd_handler).post(terminal_handler),
