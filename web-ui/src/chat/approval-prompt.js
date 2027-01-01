@@ -14,11 +14,12 @@ const escapeHtml = (value) =>
 /**
  * <approval-prompt> — asks the user to approve or deny each tool call the
  * server paused on. Posts the per-call decisions to the session's approval
- * endpoint.
+ * endpoint. A single pending call collapses to one Approve/Deny pair; multiple
+ * calls get per-call controls plus Approve all and Submit decisions.
  *
  * @attr {string} approval-id - id from the stream's `approval_request` event
  * @attr {string} session-id - chat session id
- * @attr {string} reason - why the calls need approval
+ * @attr {string} reason - why the calls need approval (rendered as markdown)
  * @attr {string} tool-calls - JSON array of pending tool calls
  * @attr {string} resolved - "approved" | "denied" | "mixed" | "expired" once settled
  */
@@ -70,40 +71,63 @@ class ApprovalPrompt extends HTMLElement {
       return;
     }
 
-    const reason = escapeHtml(this.getAttribute('reason') || '');
+    const reasonText = this.getAttribute('reason') || '';
+    let reasonHtml;
+    try {
+      reasonHtml = marked.parse(reasonText, { breaks: true });
+    } catch (error) {
+      console.error('Invalid approval reason markdown:', error);
+      reasonHtml = `<p>${escapeHtml(reasonText)}</p>`;
+    }
+
     const buttonBase =
       'inline-flex items-center justify-center rounded-[12px] px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed';
     const selectedRing = 'ring-2 ring-ink ring-offset-2 ring-offset-mist';
     const disabled = this.#pending ? 'disabled' : '';
-    const calls = this.toolCalls
+    const toolCalls = this.toolCalls;
+    const singleCall = toolCalls.length === 1;
+    const calls = toolCalls
       .map((call) => {
         const id = call.id || '';
         const decision = this.#decisions.get(id);
         const approveSelected = decision === true;
         const denySelected = decision === false;
+        const controls = singleCall
+          ? ''
+          : `<div class="mt-2 flex gap-2">
+              <button data-decision="approve" data-call-id="${escapeHtml(id)}" type="button" aria-pressed="${approveSelected}" class="${buttonBase} bg-teal-strong text-white hover:bg-teal ${approveSelected ? selectedRing : ''}" ${disabled}>Approve</button>
+              <button data-decision="deny" data-call-id="${escapeHtml(id)}" type="button" aria-pressed="${denySelected}" class="${buttonBase} bg-mist text-ink hover:bg-line ${denySelected ? selectedRing : ''}" ${disabled}>Deny</button>
+            </div>`;
         return `
           <li class="rounded-lg border border-line bg-mist p-2" data-tool-call-id="${escapeHtml(id)}">
             <div class="text-sm font-semibold text-ink">${escapeHtml(call.function?.name || '')}</div>
-            <pre class="mt-1 overflow-auto whitespace-pre-wrap break-all text-xs text-muted">${escapeHtml(call.function?.arguments || '')}</pre>
-            <div class="mt-2 flex gap-2">
-              <button data-decision="approve" data-call-id="${escapeHtml(id)}" type="button" aria-pressed="${approveSelected}" class="${buttonBase} bg-teal-strong text-white hover:bg-teal ${approveSelected ? selectedRing : ''}" ${disabled}>Approve</button>
-              <button data-decision="deny" data-call-id="${escapeHtml(id)}" type="button" aria-pressed="${denySelected}" class="${buttonBase} bg-mist text-ink hover:bg-line ${denySelected ? selectedRing : ''}" ${disabled}>Deny</button>
-            </div>
+            <pre class="mt-1 max-h-40 overflow-auto whitespace-pre-wrap break-all text-xs text-muted">${escapeHtml(call.function?.arguments || '')}</pre>
+            ${controls}
           </li>`;
       })
       .join('');
 
     const submitDisabled = this.#pending || !this.allDecided();
+    const footer = singleCall
+      ? `
+          <div class="mt-4 flex gap-2">
+            <button data-decision="approve" data-call-id="${escapeHtml(toolCalls[0].id || '')}" type="button" class="${buttonBase} bg-teal-strong text-white hover:bg-teal" ${disabled}>Approve</button>
+            <button data-decision="deny" data-call-id="${escapeHtml(toolCalls[0].id || '')}" type="button" class="${buttonBase} bg-mist text-ink hover:bg-line" ${disabled}>Deny</button>
+          </div>`
+      : `
+          <div class="mt-4 flex items-center gap-3">
+            <button data-submit type="button" class="inline-flex items-center justify-center rounded-[12px] bg-teal-strong px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-teal disabled:cursor-not-allowed disabled:opacity-50" ${submitDisabled ? 'disabled' : ''}>Submit decisions</button>
+            <button data-approve-all type="button" class="${buttonBase} bg-teal-tint text-teal-strong hover:bg-teal hover:text-white" ${disabled}>Approve all</button>
+            <span class="text-xs text-muted">Choose Approve or Deny for each tool call.</span>
+          </div>`;
+
     this.innerHTML = `
       <div class="mb-4 flex justify-start">
         <div class="w-full rounded-bubble border border-amber-ink bg-card p-4 text-body md:p-6">
           <div class="text-sm font-bold text-amber-ink">Approval required</div>
-          <p class="mt-1 text-sm text-body">${reason}</p>
+          <div class="markdown mt-1 text-sm text-body">${reasonHtml}</div>
           <ul class="mt-3 space-y-2">${calls}</ul>
-          <div class="mt-4 flex items-center gap-3">
-            <button data-submit type="button" class="inline-flex items-center justify-center rounded-[12px] bg-teal-strong px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-teal disabled:cursor-not-allowed disabled:opacity-50" ${submitDisabled ? 'disabled' : ''}>Submit decisions</button>
-            <span class="text-xs text-muted">Choose Approve or Deny for each tool call.</span>
-          </div>
+          ${footer}
         </div>
       </div>
     `;
@@ -115,13 +139,20 @@ class ApprovalPrompt extends HTMLElement {
           button.dataset.callId,
           button.dataset.decision === 'approve',
         );
-        if (this.toolCalls.length === 1) {
+        if (singleCall) {
           this.submit();
         } else {
           this.render();
         }
       });
     }
+    this.querySelector('[data-approve-all]')?.addEventListener('click', () => {
+      if (this.#pending || this.hasAttribute('resolved')) return;
+      for (const call of toolCalls) {
+        this.#decisions.set(call.id, true);
+      }
+      this.submit();
+    });
     this.querySelector('[data-submit]')?.addEventListener('click', () =>
       this.submit(),
     );

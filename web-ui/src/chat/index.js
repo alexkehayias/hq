@@ -1141,6 +1141,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const bubble = approvalBubbles.get(id);
     if (!bubble) return;
     bubble.hidden = false;
+    bubble.setThinkingHidden(false);
     approvalBubbles.delete(id);
   };
 
@@ -1162,8 +1163,12 @@ document.addEventListener('DOMContentLoaded', () => {
         );
         document.getElementById('chat-display').prepend(prompt);
         approvalPrompts.set(parsed.id, prompt);
-        if (bubble?.isLoading) {
-          bubble.hidden = true;
+        if (bubble) {
+          if (bubble.isLoading) {
+            bubble.hidden = true;
+          } else {
+            bubble.setThinkingHidden(true);
+          }
           approvalBubbles.set(parsed.id, bubble);
         }
         scrollToBottom();

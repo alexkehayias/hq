@@ -115,26 +115,7 @@ pub async fn run(
     let zsh_config_dir = ".hq-data";
     fs::create_dir_all(zsh_config_dir).await?;
     let zshrc_path = format!("{zsh_config_dir}/.zshrc");
-    let zshrc_content = format!(
-        "# hq worktree zsh configuration\n\
-         # Sources the user's config first, then overrides with worktree env vars.\n\
-         \n\
-         # Source user's global zsh config (sourced for all zsh invocations)\n\
-         if [ -f \"$HOME/.zshenv\" ]; then\n\
-         \x20  source \"$HOME/.zshenv\"\n\
-         fi\n\
-         \n\
-         # Source user's interactive zsh config\n\
-         if [ -f \"$HOME/.zshrc\" ]; then\n\
-         \x20  source \"$HOME/.zshrc\"\n\
-         fi\n\
-         \n\
-         # Override with worktree-specific env vars (set after user config)\n\
-         export HQ_STORAGE_PATH=.hq-data\n\
-         export HQ_PORT={port}\n\
-         export HQ_HOST={host}\n"
-    );
-    fs::write(&zshrc_path, zshrc_content).await?;
+    fs::write(&zshrc_path, worktree_zshrc(port, &host)).await?;
     println!("  Wrote .hq-data/.zshrc with worktree env vars");
 
     // Step 5: Set env vars for child processes
@@ -197,6 +178,40 @@ pub async fn run(
     }
 
     Ok(())
+}
+
+/// The zsh config written to `.hq-data/.zshrc` for a worktree. It sources the
+/// user's zsh config (API keys included), exports the worktree env vars, and
+/// fills in placeholders for vars the server requires at startup so a fresh
+/// worktree can boot even when the user's config omits them.
+fn worktree_zshrc(port: u16, host: &str) -> String {
+    format!(
+        "# hq worktree zsh configuration\n\
+         # Sources the user's config first, then overrides with worktree env vars.\n\
+         \n\
+         # Source user's global zsh config (sourced for all zsh invocations)\n\
+         if [ -f \"$HOME/.zshenv\" ]; then\n\
+         \x20  source \"$HOME/.zshenv\"\n\
+         fi\n\
+         \n\
+         # Source user's interactive zsh config\n\
+         if [ -f \"$HOME/.zshrc\" ]; then\n\
+         \x20  source \"$HOME/.zshrc\"\n\
+         fi\n\
+         \n\
+         # Override with worktree-specific env vars (set after user config)\n\
+         export HQ_STORAGE_PATH=.hq-data\n\
+         export HQ_PORT={port}\n\
+         export HQ_HOST={host}\n\
+         \n\
+         # Placeholders for vars the server requires at startup. Real values from\n\
+         # the user's config above are kept; these only fill in gaps.\n\
+         export HQ_NOTES_DEPLOY_KEY_PATH=\"${{HQ_NOTES_DEPLOY_KEY_PATH:-placeholder}}\"\n\
+         export HQ_VAPID_KEY_PATH=\"${{HQ_VAPID_KEY_PATH:-placeholder}}\"\n\
+         export HQ_GMAIL_CLIENT_ID=\"${{HQ_GMAIL_CLIENT_ID:-placeholder}}\"\n\
+         export HQ_GMAIL_CLIENT_SECRET=\"${{HQ_GMAIL_CLIENT_SECRET:-placeholder}}\"\n\
+         export HQ_KAGI_API_KEY=\"${{HQ_KAGI_API_KEY:-placeholder}}\"\n"
+    )
 }
 
 /// Ensure a Rex server is running. `rex server status` tells us whether one is already
@@ -480,5 +495,26 @@ mod tests {
     fn test_pick_port_default_base() {
         let port = pick_port("127.0.0.1", 2222);
         assert!(port >= 2222, "port should be >= default base");
+    }
+
+    #[test]
+    fn test_worktree_zshrc_sets_required_env_defaults() {
+        let zshrc = worktree_zshrc(2345, "100.64.0.1");
+        assert!(zshrc.contains("export HQ_STORAGE_PATH=.hq-data"));
+        assert!(zshrc.contains("export HQ_PORT=2345"));
+        assert!(zshrc.contains("export HQ_HOST=100.64.0.1"));
+        for var in [
+            "HQ_NOTES_DEPLOY_KEY_PATH",
+            "HQ_VAPID_KEY_PATH",
+            "HQ_GMAIL_CLIENT_ID",
+            "HQ_GMAIL_CLIENT_SECRET",
+            "HQ_KAGI_API_KEY",
+        ] {
+            let line = format!("export {var}=\"${{{var}:-placeholder}}\"");
+            assert!(
+                zshrc.contains(&line),
+                "zshrc should default {var} when unset, got:\n{zshrc}"
+            );
+        }
     }
 }

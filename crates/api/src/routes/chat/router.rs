@@ -45,6 +45,7 @@ use hq::ai::tools::{
 use hq::anthropic::claude::{ClaudeCodeSession, Delta, StreamEvent};
 use hq::channels::prompt::system_prompt_section;
 use hq::core::AppConfig;
+use hq::core::markdown_render;
 use hq::loops::db::workspace_id_for_session;
 use hq::loops::supervisor::LoopSupervisorConfig;
 use hq::notify::{
@@ -852,7 +853,11 @@ async fn chat_handler(
         let db = approval_db.clone();
         let vapid_key_path = approval_vapid_key_path.clone();
         let notification_url = notification_url.clone();
-        let body = reason.to_string();
+        // The reason is markdown for the approval dialog; notifications are
+        // plain text.
+        let body = markdown_render::render(reason, 200, false)
+            .trim()
+            .to_string();
         tokio::spawn(async move {
             let payload = PushNotificationPayload::new(
                 NotificationType::Alert,
