@@ -143,6 +143,17 @@ class MessageBubble extends HTMLElement {
     }
   }
 
+  // Hide or show the thinking indicator while an approval prompt takes over.
+  // When there's no message content yet, hide the bubble shell too so it
+  // doesn't leave an empty bubble above the approval prompt.
+  setThinkingHidden(hidden) {
+    const reasoning = this.querySelector('.reasoning details');
+    if (reasoning) reasoning.hidden = hidden;
+    const markdown = this.querySelector('.markdown');
+    const hasContent = Boolean(markdown?.textContent?.trim());
+    this.hidden = hidden && !hasContent;
+  }
+
   // Stop the spinner once the response has finished streaming.
   finishReasoning() {
     const icon = this.querySelector('[data-hq-thinking-icon]');
