@@ -72,27 +72,27 @@ fn take_pending(
 /// Publishes approval prompts to a chat session's stream and waits for the
 /// answer.
 pub struct ApiApprovalHandler {
-    session_id: String,
-    tx: mpsc::UnboundedSender<String>,
     approvals: ApprovalRegistry,
     stream: Arc<SessionStream>,
     notifier: Option<ApprovalNotifier>,
+    session_id: String,
+    tx: mpsc::UnboundedSender<String>,
 }
 
 impl ApiApprovalHandler {
     pub fn new(
-        session_id: String,
-        tx: mpsc::UnboundedSender<String>,
         approvals: ApprovalRegistry,
         stream: Arc<SessionStream>,
         notifier: Option<ApprovalNotifier>,
+        session_id: String,
+        tx: mpsc::UnboundedSender<String>,
     ) -> Self {
         Self {
-            session_id,
-            tx,
             approvals,
             stream,
             notifier,
+            session_id,
+            tx,
         }
     }
 }
@@ -205,11 +205,11 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let approvals = ApprovalRegistry::default();
         let handler = ApiApprovalHandler::new(
-            "session".to_string(),
-            tx,
             approvals.clone(),
             test_stream(),
             None,
+            "session".to_string(),
+            tx,
         );
 
         let turn = tokio::spawn(async move {
@@ -278,11 +278,11 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let approvals = ApprovalRegistry::default();
         let handler = ApiApprovalHandler::new(
-            "session".to_string(),
-            tx,
             approvals.clone(),
             test_stream(),
             None,
+            "session".to_string(),
+            tx,
         );
 
         let turn = tokio::spawn(async move {
@@ -320,11 +320,11 @@ mod tests {
             let _ = notify_tx.send(reason.to_string());
         });
         let handler = ApiApprovalHandler::new(
-            "session".to_string(),
-            tx,
             approvals.clone(),
             test_stream(),
             Some(notifier),
+            "session".to_string(),
+            tx,
         );
 
         let turn = tokio::spawn(async move {
@@ -368,11 +368,11 @@ mod tests {
             let _ = notify_tx.send(reason.to_string());
         });
         let handler = ApiApprovalHandler::new(
-            "session".to_string(),
-            tx,
             approvals.clone(),
             Arc::clone(&stream),
             Some(notifier),
+            "session".to_string(),
+            tx,
         );
 
         let turn = tokio::spawn(async move {

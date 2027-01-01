@@ -873,11 +873,11 @@ async fn chat_handler(
         .tools(all_tools)
         .streaming(tx.clone())
         .approval(Box::new(ApiApprovalHandler::new(
-            session_id.clone(),
-            tx.clone(),
             approvals,
             approval_stream,
             Some(approval_notifier),
+            session_id.clone(),
+            tx.clone(),
         )))
         .middleware(vec![
             Box::new(InfiniteLoopDetector::new(3)),
