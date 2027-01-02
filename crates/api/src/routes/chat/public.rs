@@ -71,12 +71,40 @@ pub struct ChatTranscriptResponse {
     pub in_progress: bool,
 }
 
-#[derive(Deserialize)]
-pub struct ApprovalAnswer {
-    /// Id from the `approval_request` stream event.
-    pub approval_id: String,
-    /// Per-tool-call decisions keyed by tool call id.
-    pub decisions: HashMap<String, bool>,
+/// The user's answer to an approval prompt, tagged with the kind of prompt it
+/// answers so a choice can't be posted for a tool-call approval (or vice
+/// versa).
+#[derive(Deserialize, Debug, Clone)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ApprovalAnswer {
+    ToolCalls {
+        /// Id from the `approval_request` stream event.
+        approval_id: String,
+        /// Per-tool-call decisions keyed by tool call id.
+        #[serde(default)]
+        decisions: HashMap<String, bool>,
+    },
+    Elicitation {
+        /// Id from the `approval_request` stream event.
+        approval_id: String,
+        /// Selected choice for an MCP form elicitation, e.g. `ALLOW_ONCE`.
+        #[serde(default)]
+        choice: Option<String>,
+        /// True when the user dismissed an MCP form elicitation.
+        #[serde(default)]
+        cancelled: bool,
+    },
+}
+
+impl ApprovalAnswer {
+    /// Id from the `approval_request` stream event this answers.
+    pub fn approval_id(&self) -> &str {
+        match self {
+            Self::ToolCalls { approval_id, .. } | Self::Elicitation { approval_id, .. } => {
+                approval_id
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]

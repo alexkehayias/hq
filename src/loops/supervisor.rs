@@ -71,7 +71,7 @@ async fn build_loop_tools(
         if tool_names.iter().any(|name| !registry.contains(name)) {
             match mcp {
                 Some(mcp) => mcp
-                    .tools()
+                    .tools(None)
                     .await
                     .into_iter()
                     .map(|tool| (tool.function_name(), tool))

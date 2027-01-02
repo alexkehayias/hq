@@ -32,9 +32,9 @@ use hq::ai::chat::commands::{SlashCommand, get_help_text};
 use hq::ai::chat::models::SessionMode;
 use hq::ai::chat::workspace::{ensure_workspace, workspace_root};
 use hq::ai::chat::{
-    ChatBuilder, InfiniteLoopDetector, InvisibleCharFilter, ToolSecurityMiddleware,
-    find_chat_session_by_id, find_session_title, get_or_create_session, insert_chat_message,
-    set_session_mode, user_message_with_attachments,
+    ChatBuilder, InfiniteLoopDetector, InvisibleCharFilter, ToolApprovalHandler,
+    ToolSecurityMiddleware, find_chat_session_by_id, find_session_title, get_or_create_session,
+    insert_chat_message, set_session_mode, user_message_with_attachments,
 };
 use hq::ai::tools::{
     BashTool, CalendarTool, CodeModeTool, CreateChannelTool, CreateLoopTool, DateTimeTool,
@@ -48,6 +48,7 @@ use hq::core::AppConfig;
 use hq::core::markdown_render;
 use hq::loops::db::workspace_id_for_session;
 use hq::loops::supervisor::LoopSupervisorConfig;
+use hq::mcp::SYSTEM_PROMPT_SECTION;
 use hq::notify::{
     NotificationType, PushNotificationPayload, broadcast_push_notification,
     find_all_notification_subscriptions, mark_push_subscription_invalid,
@@ -777,12 +778,13 @@ async fn chat_handler(
         // NOTE: The system message is effectively immutable. Adding
         // new skills and continuing a chat session may cause it to
         // not be found.
-        let mut system_content = state
-            .read()
-            .expect("Unable to read share state")
-            .config
-            .system_message
-            .clone();
+        let (mut system_content, gmail_mcp_enabled) = {
+            let shared = state.read().expect("Unable to read share state");
+            (
+                shared.config.system_message.clone(),
+                shared.config.gmail_mcp.is_some(),
+            )
+        };
 
         // Append skill instructions if there are skills in the registry
         {
@@ -811,6 +813,12 @@ async fn chat_handler(
         // Describe channels and loops, including the default timer channels.
         system_content.push_str(&system_prompt_section());
 
+        // Guide the model through server-driven Gmail MCP approvals: use the
+        // write tool that matches the request, and stop on denial.
+        if gmail_mcp_enabled {
+            system_content.push_str(SYSTEM_PROMPT_SECTION);
+        }
+
         tracing::debug!("System message: {}", &system_content);
 
         // Save the system message and add it as the first message in
@@ -834,17 +842,6 @@ async fn chat_handler(
         .collect();
     code_mode_tool.seed_used_tools(used_tools);
     all_tools.push(Box::new(code_mode_tool));
-
-    // MCP tools are discovered lazily and cached. An unreachable server is
-    // logged and skipped so it can never break a chat turn.
-    let mcp = state
-        .read()
-        .expect("Unable to read share state")
-        .mcp
-        .clone();
-    all_tools.extend(mcp.tools().await);
-
-    let workspace_path = workspace_root(&storage_path_owned, &workspace_id);
 
     let approval_stream = Arc::clone(&stream);
     let approval_db = db.clone();
@@ -870,6 +867,25 @@ async fn chat_handler(
             broadcast_to_all_devices(db, vapid_key_path, payload).await;
         });
     });
+    let approval_handler: Arc<dyn ToolApprovalHandler> = Arc::new(ApiApprovalHandler::new(
+        approvals,
+        approval_stream,
+        Some(approval_notifier),
+        session_id.clone(),
+        tx.clone(),
+    ));
+
+    // MCP tools are discovered lazily and cached. An unreachable server is
+    // logged and skipped so it can never break a chat turn. Server-driven
+    // form elicitations use the same approval handler as middleware approvals.
+    let mcp = state
+        .read()
+        .expect("Unable to read share state")
+        .mcp
+        .clone();
+    all_tools.extend(mcp.tools(Some(Arc::clone(&approval_handler))).await);
+
+    let workspace_path = workspace_root(&storage_path_owned, &workspace_id);
 
     let mut chat = ChatBuilder::new(&openai_api_hostname, &openai_api_key, &openai_model)
         .database(&db, Some(&session_id), None)
@@ -877,13 +893,7 @@ async fn chat_handler(
         .workspace_path(&workspace_path)
         .tools(all_tools)
         .streaming(tx.clone())
-        .approval(Box::new(ApiApprovalHandler::new(
-            approvals,
-            approval_stream,
-            Some(approval_notifier),
-            session_id.clone(),
-            tx.clone(),
-        )))
+        .approval(approval_handler)
         .middleware(vec![
             Box::new(InfiniteLoopDetector::new(3)),
             Box::new(ToolSecurityMiddleware::default()),

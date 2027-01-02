@@ -1,9 +1,11 @@
+use std::sync::Arc;
+
 use anyhow::Error;
 use async_trait::async_trait;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{McpClient, McpToolDefinition};
+use super::{McpSession, McpToolDefinition};
 use crate::openai::{ToolCall, ToolType};
 
 /// An MCP tool exposed as an OpenAI function tool.
@@ -16,7 +18,7 @@ pub struct McpTool {
     r#type: ToolType,
     function: McpFunction,
     #[serde(skip_serializing)]
-    client: McpClient,
+    session: Arc<McpSession>,
     #[serde(skip_serializing)]
     remote_name: String,
 }
@@ -48,7 +50,7 @@ impl ToolCall for McpTool {
             }
         };
 
-        match self.client.call_tool(&self.remote_name, arguments).await {
+        match self.session.call_tool(&self.remote_name, arguments).await {
             Ok(output) => Ok(output),
             Err(error) => Ok(format!(
                 "Error calling MCP tool '{}': {error:#}",
@@ -63,7 +65,7 @@ impl ToolCall for McpTool {
 }
 
 impl McpTool {
-    pub fn new(client: McpClient, definition: McpToolDefinition) -> Self {
+    pub(crate) fn new(session: Arc<McpSession>, definition: McpToolDefinition) -> Self {
         let description = if definition.description.trim().is_empty() {
             format!("MCP tool '{}'", definition.name)
         } else {
@@ -73,14 +75,14 @@ impl McpTool {
         Self {
             r#type: ToolType::Function,
             function: McpFunction {
-                name: tool_name(client.server(), &definition.name),
+                name: tool_name(session.server_name(), &definition.name),
                 description,
                 parameters: definition.input_schema,
                 // MCP schemas are not guaranteed to satisfy OpenAI's strict
                 // mode (every property required, no extra properties).
                 strict: false,
             },
-            client,
+            session,
             remote_name: definition.name,
         }
     }

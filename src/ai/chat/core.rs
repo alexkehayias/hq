@@ -73,7 +73,7 @@ pub struct Chat {
     middleware: Vec<Box<dyn ToolCallMiddleware>>,
     // Asks the user to approve tool calls that middleware flags. When unset,
     // flagged calls are rejected immediately.
-    approval: Option<Box<dyn ToolApprovalHandler>>,
+    approval: Option<Arc<dyn ToolApprovalHandler>>,
     // Directory holding the session workspace, used to resolve image
     // attachment references before sending them to the model.
     workspace_path: Option<PathBuf>,
@@ -574,7 +574,7 @@ pub struct ChatBuilder {
     tx: Option<mpsc::UnboundedSender<String>>,
     tags: Option<Vec<String>>,
     middleware: Vec<Box<dyn ToolCallMiddleware>>,
-    approval: Option<Box<dyn ToolApprovalHandler>>,
+    approval: Option<Arc<dyn ToolApprovalHandler>>,
     workspace_path: Option<PathBuf>,
 }
 
@@ -674,7 +674,7 @@ impl ChatBuilder {
 
     /// Set the handler that asks the user to approve tool calls middleware
     /// flags. Without one, flagged calls are rejected immediately.
-    pub fn approval(mut self, handler: Box<dyn ToolApprovalHandler>) -> Self {
+    pub fn approval(mut self, handler: Arc<dyn ToolApprovalHandler>) -> Self {
         self.approval = Some(handler);
         self
     }
@@ -2498,7 +2498,7 @@ data: [DONE]
         }
     }
 
-    async fn run_approval_turn(handler: Option<Box<dyn ToolApprovalHandler>>) -> Vec<Message> {
+    async fn run_approval_turn(handler: Option<Arc<dyn ToolApprovalHandler>>) -> Vec<Message> {
         let server = approval_test_server().await;
         let tools = vec![Box::new(ApprovalMockTool) as crate::openai::BoxedToolCall];
         let mut builder = ChatBuilder::new(&server.url(), "test-key", "gpt-4")
@@ -2515,7 +2515,7 @@ data: [DONE]
 
     #[tokio::test]
     async fn test_approval_approve_runs_tool() {
-        let messages = run_approval_turn(Some(Box::new(ApproveHandler))).await;
+        let messages = run_approval_turn(Some(Arc::new(ApproveHandler))).await;
         let tool_result = messages
             .iter()
             .find(|m| *m.role() == Role::Tool)
@@ -2525,7 +2525,7 @@ data: [DONE]
 
     #[tokio::test]
     async fn test_approval_deny_returns_rejection() {
-        let messages = run_approval_turn(Some(Box::new(DenyHandler))).await;
+        let messages = run_approval_turn(Some(Arc::new(DenyHandler))).await;
         let tool_result = messages
             .iter()
             .find(|m| *m.role() == Role::Tool)
