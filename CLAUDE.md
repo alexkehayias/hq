@@ -235,6 +235,14 @@ latest schema.
   `gmailmcp.googleapis.com` service enabled in the Google Cloud project.
 - MCP tools are appended to the chat tool list on demand; an unreachable
   server logs an error and the turn continues without its tools.
+- Google Workspace MCP servers pause sensitive tool calls for user approval
+  with stateless **form elicitation** on `/mcp/v1` (`InputRequiredResult`).
+  `McpClient::call_tool` advertises `elicitation.form`, drives the
+  `input_required` retry loop (`requestState` + `inputResponses`), and routes
+  each approval form through the same `ToolApprovalHandler` as middleware
+  approvals — `ApiApprovalHandler` publishes it on the session stream and the
+  web UI renders it with `<approval-prompt>`. Background loops pass no handler,
+  so elicitations are cancelled and the server denies the action.
 
 ### API Server (`crates/api/src/`)
 Routes built with Axum:

@@ -1,9 +1,12 @@
+use std::sync::Arc;
+
 use anyhow::Error;
 use async_trait::async_trait;
 use serde::Serialize;
 use serde_json::Value;
 
 use super::{McpClient, McpToolDefinition};
+use crate::ai::chat::ToolApprovalHandler;
 use crate::openai::{ToolCall, ToolType};
 
 /// An MCP tool exposed as an OpenAI function tool.
@@ -19,6 +22,8 @@ pub struct McpTool {
     client: McpClient,
     #[serde(skip_serializing)]
     remote_name: String,
+    #[serde(skip_serializing)]
+    approval: Option<Arc<dyn ToolApprovalHandler>>,
 }
 
 #[derive(Serialize)]
@@ -48,7 +53,11 @@ impl ToolCall for McpTool {
             }
         };
 
-        match self.client.call_tool(&self.remote_name, arguments).await {
+        match self
+            .client
+            .call_tool(&self.remote_name, arguments, self.approval.as_deref())
+            .await
+        {
             Ok(output) => Ok(output),
             Err(error) => Ok(format!(
                 "Error calling MCP tool '{}': {error:#}",
@@ -63,7 +72,11 @@ impl ToolCall for McpTool {
 }
 
 impl McpTool {
-    pub fn new(client: McpClient, definition: McpToolDefinition) -> Self {
+    pub fn new(
+        client: McpClient,
+        definition: McpToolDefinition,
+        approval: Option<Arc<dyn ToolApprovalHandler>>,
+    ) -> Self {
         let description = if definition.description.trim().is_empty() {
             format!("MCP tool '{}'", definition.name)
         } else {
@@ -82,6 +95,7 @@ impl McpTool {
             },
             client,
             remote_name: definition.name,
+            approval,
         }
     }
 }

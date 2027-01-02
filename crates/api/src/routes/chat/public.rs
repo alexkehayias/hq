@@ -76,7 +76,14 @@ pub struct ApprovalAnswer {
     /// Id from the `approval_request` stream event.
     pub approval_id: String,
     /// Per-tool-call decisions keyed by tool call id.
+    #[serde(default)]
     pub decisions: HashMap<String, bool>,
+    /// Selected choice for an MCP form elicitation, e.g. `ALLOW_ONCE`.
+    #[serde(default)]
+    pub choice: Option<String>,
+    /// True when the user dismissed an MCP form elicitation.
+    #[serde(default)]
+    pub cancelled: bool,
 }
 
 #[derive(Deserialize)]

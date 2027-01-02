@@ -1153,11 +1153,18 @@ document.addEventListener('DOMContentLoaded', () => {
         const prompt = new ApprovalPrompt();
         prompt.setAttribute('approval-id', parsed.id);
         prompt.setAttribute('session-id', sessionId);
-        prompt.setAttribute('reason', parsed.reason || '');
-        prompt.setAttribute(
-          'tool-calls',
-          JSON.stringify(parsed.tool_calls || []),
-        );
+        if (parsed.kind === 'elicitation' && parsed.elicitation) {
+          prompt.setAttribute(
+            'elicitation',
+            JSON.stringify(parsed.elicitation),
+          );
+        } else {
+          prompt.setAttribute('reason', parsed.reason || '');
+          prompt.setAttribute(
+            'tool-calls',
+            JSON.stringify(parsed.tool_calls || []),
+          );
+        }
         prompt.addEventListener('approval-settled', () =>
           revealApprovalBubble(parsed.id),
         );
@@ -1178,13 +1185,25 @@ document.addEventListener('DOMContentLoaded', () => {
     if (parsed.type === 'approval_resolved') {
       const prompt = approvalPrompts.get(parsed.id);
       if (prompt) {
-        const values = Object.values(parsed.decisions || {});
-        const allApproved = values.length > 0 && values.every(Boolean);
-        const allDenied = values.every((value) => !value);
-        prompt.setAttribute(
-          'resolved',
-          allApproved ? 'approved' : allDenied ? 'denied' : 'mixed',
-        );
+        let resolved;
+        if (parsed.kind === 'elicitation') {
+          if (parsed.cancelled) {
+            resolved = 'cancelled';
+          } else {
+            const choice = String(parsed.choice || '');
+            resolved = choice.startsWith('ALLOW')
+              ? 'approved'
+              : choice.startsWith('DENY')
+                ? 'denied'
+                : 'cancelled';
+          }
+        } else {
+          const values = Object.values(parsed.decisions || {});
+          const allApproved = values.length > 0 && values.every(Boolean);
+          const allDenied = values.every((value) => !value);
+          resolved = allApproved ? 'approved' : allDenied ? 'denied' : 'mixed';
+        }
+        prompt.setAttribute('resolved', resolved);
         approvalPrompts.delete(parsed.id);
       }
       revealApprovalBubble(parsed.id);

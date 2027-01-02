@@ -1,9 +1,11 @@
-//! Pauses a chat turn for user approval of tool calls flagged by middleware.
+//! Pauses a chat turn for user approval of tool calls flagged by middleware,
+//! and for server-driven MCP form elicitations.
 //!
-//! The chat loop awaits [`ApiApprovalHandler::request_approval`], which
-//! publishes an `approval_request` event on the session stream and waits for
-//! the client to POST an answer. Pending approvals live only in memory, so a
-//! server restart drops any unanswered prompt.
+//! The chat loop awaits [`ApiApprovalHandler::request_approval`] (or an MCP
+//! tool awaits [`ApiApprovalHandler::request_elicitation`]), which publishes an
+//! `approval_request` event on the session stream and waits for the client to
+//! POST an answer. Pending prompts live only in memory, so a server restart
+//! drops any unanswered prompt.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
@@ -20,7 +22,9 @@ use super::public::ApprovalAnswer;
 use super::stream::SessionStream;
 use crate::public::ApiError;
 use crate::state::AppState;
-use hq::ai::chat::{ToolApproval, ToolApprovalHandler, ToolApprovalRequest};
+use hq::ai::chat::{
+    ElicitationRequest, ElicitationResponse, ToolApproval, ToolApprovalHandler, ToolApprovalRequest,
+};
 
 type SharedState = Arc<RwLock<AppState>>;
 
@@ -28,10 +32,16 @@ type SharedState = Arc<RwLock<AppState>>;
 /// client, so the user can be notified on another device.
 pub type ApprovalNotifier = Box<dyn Fn(&str) + Send + Sync>;
 
+/// How the waiting chat task should be resumed when the user answers.
+enum PendingAnswer {
+    ToolCalls(oneshot::Sender<ToolApproval>),
+    Elicitation(oneshot::Sender<ElicitationResponse>),
+}
+
 /// An approval prompt waiting for the client's answer.
 pub struct PendingApproval {
     session_id: String,
-    responder: oneshot::Sender<ToolApproval>,
+    responder: PendingAnswer,
 }
 
 /// Map the resolved decisions for `tool_calls` to the wire shape.
@@ -46,7 +56,8 @@ fn decision_map(request: &ToolApprovalRequest, decision: &ToolApproval) -> HashM
 /// In-memory map of approval id -> pending prompt.
 pub type ApprovalRegistry = Arc<Mutex<HashMap<String, PendingApproval>>>;
 
-/// Whether `session_id` has a tool-call approval awaiting an answer.
+/// Whether `session_id` has an approval or elicitation prompt awaiting an
+/// answer.
 pub fn has_pending_approval(approvals: &ApprovalRegistry, session_id: &str) -> bool {
     approvals
         .lock()
@@ -66,6 +77,27 @@ fn take_pending(
     match map.get(approval_id) {
         Some(pending) if pending.session_id == session_id => map.remove(approval_id),
         _ => None,
+    }
+}
+
+/// Deliver the client's answer to the waiting chat task. A dropped receiver
+/// means the turn already ended; that's harmless.
+fn deliver_answer(pending: PendingApproval, payload: ApprovalAnswer) {
+    match pending.responder {
+        PendingAnswer::ToolCalls(responder) => {
+            let _ = responder.send(ToolApproval::new(payload.decisions));
+        }
+        PendingAnswer::Elicitation(responder) => {
+            let answer = if payload.cancelled {
+                ElicitationResponse::Cancelled
+            } else {
+                match payload.choice {
+                    Some(choice) if !choice.is_empty() => ElicitationResponse::Choice(choice),
+                    _ => ElicitationResponse::Cancelled,
+                }
+            };
+            let _ = responder.send(answer);
+        }
     }
 }
 
@@ -95,6 +127,29 @@ impl ApiApprovalHandler {
             tx,
         }
     }
+
+    fn insert_pending(&self, id: String, responder: PendingAnswer) {
+        self.approvals
+            .lock()
+            .expect("approval registry poisoned")
+            .insert(
+                id,
+                PendingApproval {
+                    session_id: self.session_id.clone(),
+                    responder,
+                },
+            );
+    }
+
+    /// Notify the user on their other devices when nobody is watching the
+    /// session stream.
+    fn notify_if_absent(&self, text: &str) {
+        if self.stream.subscriber_count() == 0
+            && let Some(notifier) = &self.notifier
+        {
+            notifier(text);
+        }
+    }
 }
 
 #[async_trait]
@@ -103,16 +158,7 @@ impl ToolApprovalHandler for ApiApprovalHandler {
         let id = Uuid::new_v4().to_string();
         let (responder, response) = oneshot::channel();
 
-        self.approvals
-            .lock()
-            .expect("approval registry poisoned")
-            .insert(
-                id.clone(),
-                PendingApproval {
-                    session_id: self.session_id.clone(),
-                    responder,
-                },
-            );
+        self.insert_pending(id.clone(), PendingAnswer::ToolCalls(responder));
 
         // Goes through the model's chunk channel so the prompt is ordered
         // after the tool call it refers to, and is buffered for reconnects.
@@ -128,11 +174,7 @@ impl ToolApprovalHandler for ApiApprovalHandler {
 
         // Nobody is watching the session, so they won't see the prompt until
         // they come back. Notify them on their other devices.
-        if self.stream.subscriber_count() == 0
-            && let Some(notifier) = &self.notifier
-        {
-            notifier(&request.reason);
-        }
+        self.notify_if_absent(&request.reason);
 
         let decision = response
             .await
@@ -150,6 +192,50 @@ impl ToolApprovalHandler for ApiApprovalHandler {
         );
 
         decision
+    }
+
+    async fn request_elicitation(&self, request: ElicitationRequest) -> ElicitationResponse {
+        let id = Uuid::new_v4().to_string();
+        let (responder, response) = oneshot::channel();
+
+        self.insert_pending(id.clone(), PendingAnswer::Elicitation(responder));
+
+        let _ = self.tx.send(
+            json!({
+                "type": "approval_request",
+                "id": id,
+                "kind": "elicitation",
+                "elicitation": &request,
+            })
+            .to_string(),
+        );
+
+        let notification = if request.title.trim().is_empty() {
+            &request.message
+        } else {
+            &request.title
+        };
+        self.notify_if_absent(notification);
+
+        let answer = response.await.unwrap_or(ElicitationResponse::Cancelled);
+
+        let resolved = match &answer {
+            ElicitationResponse::Choice(choice) => json!({
+                "type": "approval_resolved",
+                "id": id,
+                "kind": "elicitation",
+                "choice": choice,
+            }),
+            ElicitationResponse::Cancelled => json!({
+                "type": "approval_resolved",
+                "id": id,
+                "kind": "elicitation",
+                "cancelled": true,
+            }),
+        };
+        let _ = self.tx.send(resolved.to_string());
+
+        answer
     }
 }
 
@@ -169,8 +255,7 @@ pub async fn answer_approval(
         return Ok(StatusCode::NOT_FOUND);
     };
 
-    // The receiver is gone if the turn already ended; that's harmless.
-    let _ = pending.responder.send(ToolApproval::new(payload.decisions));
+    deliver_answer(pending, payload);
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -179,6 +264,7 @@ pub async fn answer_approval(
 mod tests {
     use super::*;
     use crate::routes::chat::stream;
+    use hq::ai::chat::ElicitationChoice;
     use hq::openai::{FunctionCall, FunctionCallFn};
     use std::collections::HashMap;
     use std::time::Duration;
@@ -198,6 +284,38 @@ mod tests {
             id: id.into(),
             r#type: "function".into(),
         }
+    }
+
+    fn elicitation_request() -> ElicitationRequest {
+        ElicitationRequest {
+            server: "Gmail".to_string(),
+            tool: "send_message".to_string(),
+            message: "**Architecture Review**".to_string(),
+            title: "Allow hq to use send_message for these recipients?".to_string(),
+            field: "approval_choice".to_string(),
+            choices: vec![
+                ElicitationChoice {
+                    value: "ALLOW_ONCE".to_string(),
+                    label: "Allow once".to_string(),
+                },
+                ElicitationChoice {
+                    value: "DENY_ONCE".to_string(),
+                    label: "Don't allow".to_string(),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn deserializes_elicitation_answer_without_decisions() {
+        let answer: ApprovalAnswer = serde_json::from_value(serde_json::json!({
+            "approval_id": "approval-1",
+            "choice": "ALLOW_ONCE"
+        }))
+        .expect("valid elicitation answer");
+        assert!(answer.decisions.is_empty());
+        assert_eq!(answer.choice.as_deref(), Some("ALLOW_ONCE"));
+        assert!(!answer.cancelled);
     }
 
     #[tokio::test]
@@ -233,10 +351,12 @@ mod tests {
             ("call_a".to_string(), true),
             ("call_b".to_string(), false),
         ]));
-        pending
-            .responder
-            .send(decision.clone())
-            .expect("answer approval");
+        match pending.responder {
+            PendingAnswer::ToolCalls(responder) => {
+                responder.send(decision.clone()).expect("answer approval")
+            }
+            PendingAnswer::Elicitation(_) => panic!("expected tool-call approval"),
+        }
 
         assert_eq!(turn.await.expect("turn task"), decision);
 
@@ -245,6 +365,94 @@ mod tests {
         assert_eq!(resolved["type"], "approval_resolved");
         assert_eq!(resolved["decisions"]["call_a"], true);
         assert_eq!(resolved["decisions"]["call_b"], false);
+    }
+
+    #[tokio::test]
+    async fn publishes_elicitation_and_returns_the_choice() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let approvals = ApprovalRegistry::default();
+        let handler = ApiApprovalHandler::new(
+            approvals.clone(),
+            test_stream(),
+            None,
+            "session".to_string(),
+            tx,
+        );
+
+        let turn =
+            tokio::spawn(async move { handler.request_elicitation(elicitation_request()).await });
+
+        let request: serde_json::Value =
+            serde_json::from_str(&rx.recv().await.expect("request event")).unwrap();
+        assert_eq!(request["type"], "approval_request");
+        assert_eq!(request["kind"], "elicitation");
+        assert_eq!(request["elicitation"]["server"], "Gmail");
+        assert_eq!(request["elicitation"]["tool"], "send_message");
+        assert_eq!(request["elicitation"]["choices"][0]["value"], "ALLOW_ONCE");
+        assert_eq!(request["elicitation"]["choices"][0]["label"], "Allow once");
+
+        let id = request["id"].as_str().expect("approval id").to_string();
+        let pending = take_pending(&approvals, "session", &id).expect("pending approval");
+        deliver_answer(
+            pending,
+            ApprovalAnswer {
+                approval_id: id,
+                decisions: HashMap::new(),
+                choice: Some("ALLOW_ONCE".to_string()),
+                cancelled: false,
+            },
+        );
+
+        assert_eq!(
+            turn.await.expect("turn task"),
+            ElicitationResponse::Choice("ALLOW_ONCE".to_string())
+        );
+
+        let resolved: serde_json::Value =
+            serde_json::from_str(&rx.recv().await.expect("resolved event")).unwrap();
+        assert_eq!(resolved["type"], "approval_resolved");
+        assert_eq!(resolved["kind"], "elicitation");
+        assert_eq!(resolved["choice"], "ALLOW_ONCE");
+    }
+
+    #[tokio::test]
+    async fn cancelled_elicitation_returns_cancelled() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let approvals = ApprovalRegistry::default();
+        let handler = ApiApprovalHandler::new(
+            approvals.clone(),
+            test_stream(),
+            None,
+            "session".to_string(),
+            tx,
+        );
+
+        let turn =
+            tokio::spawn(async move { handler.request_elicitation(elicitation_request()).await });
+
+        let request: serde_json::Value =
+            serde_json::from_str(&rx.recv().await.expect("request event")).unwrap();
+        let id = request["id"].as_str().expect("approval id").to_string();
+        let pending = take_pending(&approvals, "session", &id).expect("pending approval");
+        deliver_answer(
+            pending,
+            ApprovalAnswer {
+                approval_id: id,
+                decisions: HashMap::new(),
+                choice: None,
+                cancelled: true,
+            },
+        );
+
+        assert_eq!(
+            turn.await.expect("turn task"),
+            ElicitationResponse::Cancelled
+        );
+
+        let resolved: serde_json::Value =
+            serde_json::from_str(&rx.recv().await.expect("resolved event")).unwrap();
+        assert_eq!(resolved["type"], "approval_resolved");
+        assert_eq!(resolved["cancelled"], true);
     }
 
     #[test]
@@ -258,7 +466,7 @@ mod tests {
                 "approval".to_string(),
                 PendingApproval {
                     session_id: "session-a".to_string(),
-                    responder,
+                    responder: PendingAnswer::ToolCalls(responder),
                 },
             );
 
@@ -312,6 +520,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dropped_elicitation_responder_cancels() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let approvals = ApprovalRegistry::default();
+        let handler = ApiApprovalHandler::new(
+            approvals.clone(),
+            test_stream(),
+            None,
+            "session".to_string(),
+            tx,
+        );
+
+        let turn =
+            tokio::spawn(async move { handler.request_elicitation(elicitation_request()).await });
+
+        let _ = rx.recv().await.expect("request event");
+        approvals
+            .lock()
+            .expect("approval registry poisoned")
+            .clear();
+
+        assert_eq!(
+            turn.await.expect("turn task"),
+            ElicitationResponse::Cancelled
+        );
+
+        let resolved: serde_json::Value =
+            serde_json::from_str(&rx.recv().await.expect("resolved event")).unwrap();
+        assert_eq!(resolved["cancelled"], true);
+    }
+
+    #[tokio::test]
     async fn notifies_when_no_client_is_connected() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let approvals = ApprovalRegistry::default();
@@ -345,10 +584,12 @@ mod tests {
 
         let id = request["id"].as_str().expect("approval id").to_string();
         let pending = take_pending(&approvals, "session", &id).expect("pending approval");
-        pending
-            .responder
-            .send(ToolApproval::deny_all(&[call("call_a")]))
-            .expect("answer approval");
+        match pending.responder {
+            PendingAnswer::ToolCalls(responder) => responder
+                .send(ToolApproval::deny_all(&[call("call_a")]))
+                .expect("answer approval"),
+            PendingAnswer::Elicitation(_) => panic!("expected tool-call approval"),
+        }
         let decision = turn.await.expect("turn task");
         assert!(!decision.is_approved("call_a"));
     }
@@ -390,10 +631,12 @@ mod tests {
 
         let id = request["id"].as_str().expect("approval id").to_string();
         let pending = take_pending(&approvals, "session", &id).expect("pending approval");
-        pending
-            .responder
-            .send(ToolApproval::deny_all(&[call("call_a")]))
-            .expect("answer approval");
+        match pending.responder {
+            PendingAnswer::ToolCalls(responder) => responder
+                .send(ToolApproval::deny_all(&[call("call_a")]))
+                .expect("answer approval"),
+            PendingAnswer::Elicitation(_) => panic!("expected tool-call approval"),
+        }
         let decision = turn.await.expect("turn task");
         assert!(!decision.is_approved("call_a"));
     }

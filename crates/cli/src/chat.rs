@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::io::{self, Write};
+use std::sync::Arc;
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -104,7 +105,7 @@ pub async fn run(
             Box::new(ToolSecurityMiddleware::default()),
             Box::new(InvisibleCharFilter),
         ])
-        .approval(Box::new(StdinApprovalHandler))
+        .approval(Arc::new(StdinApprovalHandler))
         .build();
 
     loop {

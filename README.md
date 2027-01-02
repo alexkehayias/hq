@@ -103,7 +103,7 @@ docker run -p 2222:2222 -d hq:latest
 - `HQ_NOTE_SEARCH_API_URL` for the note search AI tool
 - `HQ_GMAIL_CLIENT_ID` and `HQ_GMAIL_CLIENT_SECRET` for the gmail API
 - `HQ_GMAIL_MCP_CLIENT_ID` and `HQ_GMAIL_MCP_CLIENT_SECRET` for the Gmail MCP OAuth app (optional)
-- `HQ_GMAIL_MCP_URL` for the Gmail MCP server (optional)
+- `HQ_GMAIL_MCP_URL` for the Gmail MCP server (optional, e.g. `https://gmailmcp.googleapis.com/mcp/v1`)
 - `HQ_GMAIL_MCP_REDIRECT_URI` for the Gmail MCP OAuth callback URL (optional)
   Gmail MCP is enabled only when all four `HQ_GMAIL_MCP_*` variables are set.
 - `HQ_KAGI_API_KEY` for the Kagi search API
