@@ -18,6 +18,7 @@ use hq::mcp::{McpClient, McpTransport};
 #[derive(Clone, Default)]
 struct MockState {
     requests: Arc<Mutex<Vec<Value>>>,
+    legacy: bool,
 }
 
 fn input_required_result() -> Value {
@@ -65,21 +66,42 @@ async fn mcp_handler(State(state): State<MockState>, headers: HeaderMap, body: S
     }));
 
     match method.as_str() {
-        "server/discover" => Json(json!({
+        "server/discover" => {
+            if state.legacy {
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32601, "message": "Method not found" }
+                }))
+                .into_response()
+            } else {
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "resultType": "complete",
+                        "supportedVersions": ["2026-07-28"],
+                        "capabilities": { "tools": {} },
+                        "ttlMs": 0,
+                        "cacheScope": "private",
+                        "_meta": {
+                            "io.modelcontextprotocol/serverInfo": {
+                                "name": "Gmail MCP",
+                                "version": "1.0"
+                            }
+                        }
+                    }
+                }))
+                .into_response()
+            }
+        }
+        "initialize" => Json(json!({
             "jsonrpc": "2.0",
             "id": id,
             "result": {
-                "resultType": "complete",
-                "supportedVersions": ["2026-07-28"],
+                "protocolVersion": "2025-11-25",
                 "capabilities": { "tools": {} },
-                "ttlMs": 0,
-                "cacheScope": "private",
-                "_meta": {
-                    "io.modelcontextprotocol/serverInfo": {
-                        "name": "Gmail MCP",
-                        "version": "1.0"
-                    }
-                }
+                "serverInfo": { "name": "Gmail MCP", "version": "1.0" }
             }
         }))
         .into_response(),
@@ -146,6 +168,7 @@ impl ToolApprovalHandler for AllowOnceHandler {
 
     async fn request_elicitation(&self, request: ElicitationRequest) -> ElicitationResponse {
         assert_eq!(request.server, "Gmail");
+        assert_eq!(request.product, "gmail");
         assert_eq!(request.tool, "send_message");
         assert_eq!(request.title, "Allow hq to use send_message?");
         assert_eq!(request.choices.len(), 2);
@@ -168,8 +191,11 @@ impl ToolApprovalHandler for CancelHandler {
     }
 }
 
-async fn spawn_mock_server() -> (MockState, String, tokio::task::JoinHandle<()>) {
-    let state = MockState::default();
+async fn spawn_mock_server(legacy: bool) -> (MockState, String, tokio::task::JoinHandle<()>) {
+    let state = MockState {
+        legacy,
+        ..MockState::default()
+    };
     let app = Router::new()
         .route("/mcp", post(mcp_handler))
         .with_state(state.clone());
@@ -183,19 +209,24 @@ async fn spawn_mock_server() -> (MockState, String, tokio::task::JoinHandle<()>)
     (state, format!("http://{address}/mcp"), server)
 }
 
-#[tokio::test]
-async fn discovers_and_retries_after_form_elicitation() {
-    let (state, url, server) = spawn_mock_server().await;
-
-    let client = McpClient::connect(
+async fn connect(url: String, approval: Option<Arc<dyn ToolApprovalHandler>>) -> McpClient {
+    McpClient::connect(
         "gmail",
         McpTransport::StreamableHttp {
             url,
             auth_token: Some("test-token".to_string()),
         },
+        approval,
     )
     .await
-    .expect("connect to mock MCP server");
+    .expect("connect to mock MCP server")
+}
+
+#[tokio::test]
+async fn discovers_and_retries_after_form_elicitation() {
+    let (state, url, server) = spawn_mock_server(false).await;
+
+    let client = connect(url, Some(Arc::new(AllowOnceHandler))).await;
 
     let tools = client.list_tools().await.expect("list tools");
     assert!(tools.is_empty());
@@ -205,7 +236,7 @@ async fn discovers_and_retries_after_form_elicitation() {
         "body": "hello"
     });
     let output = client
-        .call_tool("send_message", arguments.clone(), Some(&AllowOnceHandler))
+        .call_tool("send_message", arguments.clone())
         .await
         .expect("call tool");
     assert_eq!(output, "sent");
@@ -273,20 +304,12 @@ async fn discovers_and_retries_after_form_elicitation() {
 
 #[tokio::test]
 async fn cancelling_the_prompt_returns_the_denial_to_the_model() {
-    let (state, url, server) = spawn_mock_server().await;
+    let (state, url, server) = spawn_mock_server(false).await;
 
-    let client = McpClient::connect(
-        "gmail",
-        McpTransport::StreamableHttp {
-            url,
-            auth_token: Some("test-token".to_string()),
-        },
-    )
-    .await
-    .expect("connect to mock MCP server");
+    let client = connect(url, Some(Arc::new(CancelHandler))).await;
 
     let output = client
-        .call_tool("send_message", json!({}), Some(&CancelHandler))
+        .call_tool("send_message", json!({}))
         .await
         .expect("call tool");
     assert_eq!(
@@ -304,6 +327,35 @@ async fn cancelling_the_prompt_returns_the_denial_to_the_model() {
         retry["params"]["inputResponses"]["approval_choice"],
         json!({ "action": "cancel" })
     );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn falls_back_to_initialize_for_legacy_servers() {
+    let (state, url, server) = spawn_mock_server(true).await;
+
+    let client = connect(url, None).await;
+    let tools = client.list_tools().await.expect("list tools");
+    assert!(tools.is_empty());
+
+    let requests = state.requests.lock().unwrap().clone();
+    let methods: Vec<&str> = requests
+        .iter()
+        .filter_map(|request| request["method"].as_str())
+        .collect();
+    assert_eq!(methods.first(), Some(&"server/discover"));
+    let discover_at = methods
+        .iter()
+        .position(|method| *method == "server/discover")
+        .expect("discover probe");
+    let initialize_at = methods
+        .iter()
+        .position(|method| *method == "initialize")
+        .expect("legacy initialize");
+    assert!(discover_at < initialize_at);
+    assert!(methods.contains(&"notifications/initialized"));
+    assert!(methods.contains(&"tools/list"));
 
     server.abort();
 }

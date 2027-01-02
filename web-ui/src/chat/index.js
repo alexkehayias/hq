@@ -1185,25 +1185,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (parsed.type === 'approval_resolved') {
       const prompt = approvalPrompts.get(parsed.id);
       if (prompt) {
-        let resolved;
-        if (parsed.kind === 'elicitation') {
-          if (parsed.cancelled) {
-            resolved = 'cancelled';
-          } else {
-            const choice = String(parsed.choice || '');
-            resolved = choice.startsWith('ALLOW')
-              ? 'approved'
-              : choice.startsWith('DENY')
-                ? 'denied'
-                : 'cancelled';
-          }
-        } else {
-          const values = Object.values(parsed.decisions || {});
-          const allApproved = values.length > 0 && values.every(Boolean);
-          const allDenied = values.every((value) => !value);
-          resolved = allApproved ? 'approved' : allDenied ? 'denied' : 'mixed';
-        }
-        prompt.setAttribute('resolved', resolved);
+        prompt.setAttribute('resolved', parsed.resolved || 'cancelled');
         approvalPrompts.delete(parsed.id);
       }
       revealApprovalBubble(parsed.id);

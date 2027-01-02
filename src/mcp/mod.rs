@@ -15,11 +15,17 @@
 //! <https://developers.google.com/workspace/gmail/api/guides/configure-mcp-server>.
 //!
 //! Google Workspace MCP servers use stateless form elicitation to ask the user
-//! to approve sensitive calls. [`McpClient::call_tool`] declares the form
-//! elicitation capability, drives the `input_required` retry loop, and routes
-//! each approval form through the same [`ToolApprovalHandler`] used for
-//! middleware tool-call approvals. See
+//! to approve sensitive calls. [`McpClient::connect`] advertises the form
+//! elicitation capability, and rmcp drives the `input_required` retry loop
+//! through `HqClientHandler::create_elicitation`, which routes each approval
+//! form through the same [`ToolApprovalHandler`] used for middleware tool-call
+//! approvals. See
 //! <https://developers.google.com/workspace/guides/mcp-elicitation>.
+//!
+//! Each chat turn gets its own MCP connection (opened lazily on the first MCP
+//! tool call) so the connection's handler carries that turn's approval
+//! handler; the access token, tool list, and failure backoff are cached across
+//! turns by [`McpManager`].
 //!
 //! Long-running MCP tasks are not implemented: tools that start one return an
 //! explanatory error instead of performing the action.
@@ -34,19 +40,24 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use rmcp::RoleClient;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ClientCapabilities, ClientConfig,
-    ContentBlock, ElicitRequestParams, ElicitResult, ElicitationAction, ElicitationCapability,
-    ElicitationSchema, EnumSchema, FormElicitationCapability, Implementation, InputRequest,
-    InputRequiredResult, InputResponses, PrimitiveSchemaDefinition, ProtocolVersion,
-    SingleSelectEnumSchema,
+    CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, ContentBlock,
+    ElicitRequestParams, ElicitResult, ElicitationAction, ElicitationCapability, ElicitationSchema,
+    EnumSchema, ErrorData, FormElicitationCapability, Implementation, PrimitiveSchemaDefinition,
+    ProtocolVersion, SingleSelectEnumSchema,
 };
-use rmcp::service::{ClientLifecycleMode, ClientServiceExt, RunningService};
+// Sampling and roots are deprecated by SEP-2577, but `ClientHandler` still
+// exposes them and hq must answer them with an explicit error.
+#[allow(deprecated)]
+use rmcp::model::{CreateMessageRequestParams, CreateMessageResult, ListRootsResult};
+use rmcp::service::{
+    ClientLifecycleMode, ClientServiceExt, RequestContext, RunningService, ServiceError,
+};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::{ClientHandler, RoleClient};
 use serde_json::{Map, Value};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell};
 use tokio_rusqlite::Connection;
 
 use crate::ai::chat::{
@@ -55,6 +66,14 @@ use crate::ai::chat::{
 use crate::core::AppConfig;
 use crate::google::oauth::{find_gmail_mcp_refresh_token, refresh_access_token};
 use crate::openai::BoxedToolCall;
+
+tokio::task_local! {
+    /// Name of the MCP tool being called. rmcp's `ClientHandler` does not pass
+    /// the tool name to `create_elicitation`, and the handler runs inline in
+    /// the caller's task, so a task-local carries it safely even when a turn
+    /// runs several tool calls concurrently.
+    static CURRENT_TOOL: String;
+}
 
 /// Guidance appended to the chat system prompt when the Gmail MCP server is
 /// configured. It keeps the model from pre-emptively avoiding write tools and
@@ -90,20 +109,6 @@ struct GmailMcpServer {
 impl GmailMcpServer {
     /// The server's short name, used to prefix its tools.
     const NAME: &'static str = "gmail";
-
-    async fn connect(&self, db: &Connection) -> Result<McpClient> {
-        let refresh_token = find_gmail_mcp_refresh_token(db).await?;
-        let token =
-            refresh_access_token(&self.client_id, &self.client_secret, &refresh_token).await?;
-        McpClient::connect(
-            Self::NAME,
-            McpTransport::StreamableHttp {
-                url: self.url.clone(),
-                auth_token: Some(token.access_token),
-            },
-        )
-        .await
-    }
 }
 
 /// A tool advertised by an MCP server.
@@ -115,20 +120,24 @@ pub struct McpToolDefinition {
     pub input_schema: Value,
 }
 
-/// A live connection to an MCP server.
+/// A live connection to an MCP server, bound to the approval handler of the
+/// chat turn that created it.
 #[derive(Clone)]
 pub struct McpClient {
     server: String,
-    title: String,
-    service: Arc<RunningService<RoleClient, ClientConfig>>,
+    service: Arc<RunningService<RoleClient, HqClientHandler>>,
 }
 
 impl McpClient {
     /// Connect and initialize an MCP server.
-    pub async fn connect(server: impl Into<String>, transport: McpTransport) -> Result<Self> {
+    pub async fn connect(
+        server: impl Into<String>,
+        transport: McpTransport,
+        approval: Option<Arc<dyn ToolApprovalHandler>>,
+    ) -> Result<Self> {
         let server = server.into();
         let McpTransport::StreamableHttp { url, auth_token } = transport;
-        let title = server_title(&server, &url);
+        let (title, product) = server_identity(&server, &url);
 
         // Advertise form elicitation so Google Workspace MCP servers can ask
         // the user to approve sensitive calls instead of blocking them with
@@ -143,13 +152,25 @@ impl McpClient {
         if let Some(token) = auth_token {
             config = config.auth_header(token);
         }
-        let transport =
-            StreamableHttpClientTransport::with_client(reqwest::Client::default(), config);
+        // Bound each HTTP request (one MRTR round) so a stuck server cannot
+        // hang a chat turn. The user's approval wait between rounds is not
+        // bounded because it happens between requests.
+        let http = reqwest::Client::builder()
+            .timeout(CALL_TIMEOUT)
+            .build()
+            .context("failed to build MCP HTTP client")?;
+        let transport = StreamableHttpClientTransport::with_client(http, config);
+        let handler = HqClientHandler {
+            config: client_info,
+            title,
+            product,
+            approval,
+        };
         // Google Workspace MCP servers are stateless: they advertise protocol
         // 2026-07-28 through `server/discover`, and per-request `_meta`
         // carries the client capabilities. Fall back to the newest `initialize`
         // handshake for servers that predate discovery.
-        let service = client_info
+        let service = handler
             .serve_with_lifecycle(
                 transport,
                 ClientLifecycleMode::Auto {
@@ -164,7 +185,6 @@ impl McpClient {
 
         Ok(Self {
             server,
-            title,
             service: Arc::new(service),
         })
     }
@@ -172,11 +192,6 @@ impl McpClient {
     /// The configured server name.
     pub fn server(&self) -> &str {
         &self.server
-    }
-
-    /// The human-readable product name shown in approval prompts.
-    pub fn title(&self) -> &str {
-        &self.title
     }
 
     /// List every tool the server advertises, following pagination.
@@ -202,69 +217,43 @@ impl McpClient {
 
     /// Call a tool and flatten its content into text for the model.
     ///
-    /// When the server pauses for form elicitation, the form is shown to the
-    /// user through `approval` and the call is retried with the chosen value
-    /// and the server's opaque `requestState`.
-    pub async fn call_tool(
-        &self,
-        name: &str,
-        arguments: Value,
-        approval: Option<&dyn ToolApprovalHandler>,
-    ) -> Result<String> {
+    /// rmcp drives the `input_required` retry loop; each approval form is
+    /// answered by the turn's [`ToolApprovalHandler`] through the client's
+    /// `HqClientHandler`.
+    pub async fn call_tool(&self, name: &str, arguments: Value) -> Result<String> {
         let arguments = match arguments {
             Value::Null => Map::new(),
             Value::Object(arguments) => arguments,
             _ => bail!("MCP tool arguments must be a JSON object"),
         };
+        let params = CallToolRequestParams::new(name.to_string()).with_arguments(arguments);
 
-        let mut params = CallToolRequestParams::new(name.to_string()).with_arguments(arguments);
+        // rmcp's loop makes `max_rounds` calls, so allow one more call than
+        // the number of approval prompts we are willing to show.
+        let response = CURRENT_TOOL
+            .scope(
+                name.to_string(),
+                self.service
+                    .call_tool_with_mrtr_max_rounds(params, MAX_ELICITATION_ROUNDS + 1),
+            )
+            .await;
 
-        for round in 0..=MAX_ELICITATION_ROUNDS {
-            let response =
-                tokio::time::timeout(CALL_TIMEOUT, self.service.call_tool_once(params.clone()))
-                    .await
-                    .map_err(|_| anyhow!("timed out calling MCP tool '{name}'"))?
-                    .with_context(|| format!("failed to call MCP tool '{name}'"))?;
-
-            match response {
-                CallToolResponse::Complete(result) => return Ok(format_tool_result(result)),
-                CallToolResponse::InputRequired(result) => {
-                    // The loop runs one extra time so the last answered
-                    // challenge gets its retry; don't prompt for another round
-                    // once the cap is reached.
-                    if round == MAX_ELICITATION_ROUNDS {
-                        break;
-                    }
-                    let (responses, request_state) =
-                        resolve_input_required(&self.title, name, result, approval).await?;
-                    let state_only = responses.is_none();
-                    params.input_responses = responses;
-                    params.request_state = request_state;
-                    // A state-only round has no user prompt; back off briefly
-                    // so a misbehaving server can't spin the loop.
-                    if state_only {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                }
-                CallToolResponse::Task(_) => {
-                    return Ok(
-                        "Error: this MCP tool started a long-running task, which hq does not support"
-                            .to_string(),
-                    );
-                }
-                _ => {
-                    return Ok("Error: the MCP server returned an unsupported response".to_string());
-                }
-            }
+        match response {
+            Ok(result) => Ok(format_tool_result(result)),
+            Err(ServiceError::InputRequiredRoundsExceeded { .. }) => Ok(format!(
+                "Error: this MCP tool did not complete after {MAX_ELICITATION_ROUNDS} approval rounds"
+            )),
+            Err(ServiceError::UnexpectedResponse) => Ok(
+                "Error: the MCP server returned an unsupported response (hq does not support long-running MCP tasks)"
+                    .to_string(),
+            ),
+            Err(error) => Err(anyhow!(error))
+                .with_context(|| format!("failed to call MCP tool '{name}'")),
         }
-
-        Ok(format!(
-            "Error: this MCP tool did not complete after {MAX_ELICITATION_ROUNDS} approval rounds"
-        ))
     }
 }
 
-/// Maximum number of `input_required` rounds for a single tool call.
+/// Maximum number of `input_required` approval rounds for a single tool call.
 const MAX_ELICITATION_ROUNDS: usize = 3;
 
 /// Build the client capabilities sent on every request.
@@ -275,8 +264,9 @@ fn client_capabilities() -> ClientCapabilities {
     capabilities
 }
 
-/// Resolve the product name from the server hostname or short name.
-fn server_title(server: &str, url: &str) -> String {
+/// Resolve the display name and icon key for the server from its hostname or
+/// short name.
+fn server_identity(server: &str, url: &str) -> (String, String) {
     let host = url
         .split_once("://")
         .map(|(_, rest)| rest)
@@ -284,126 +274,136 @@ fn server_title(server: &str, url: &str) -> String {
         .split('/')
         .next()
         .unwrap_or_default();
-    match host {
-        "gmailmcp.googleapis.com" => "Gmail",
-        "calendarmcp.googleapis.com" => "Google Calendar",
-        "drivemcp.googleapis.com" => "Google Drive",
-        "docsmcp.googleapis.com" => "Google Docs",
-        "sheetsmcp.googleapis.com" => "Google Sheets",
-        "slidesmcp.googleapis.com" => "Google Slides",
-        "chatmcp.googleapis.com" => "Google Chat",
-        "people.googleapis.com" => "Google Contacts",
-        "tasksmcp.googleapis.com" => "Google Tasks",
-        "workspacemcp.googleapis.com" => "Google Workspace",
+    let (title, product) = match host {
+        "gmailmcp.googleapis.com" => ("Gmail", "gmail"),
+        "calendarmcp.googleapis.com" => ("Google Calendar", "calendar"),
+        "drivemcp.googleapis.com" => ("Google Drive", "drive"),
+        "docsmcp.googleapis.com" => ("Google Docs", "docs"),
+        "sheetsmcp.googleapis.com" => ("Google Sheets", "sheets"),
+        "slidesmcp.googleapis.com" => ("Google Slides", "slides"),
+        "chatmcp.googleapis.com" => ("Google Chat", "chat"),
+        "people.googleapis.com" => ("Google Contacts", "contacts"),
+        "tasksmcp.googleapis.com" => ("Google Tasks", "tasks"),
+        "workspacemcp.googleapis.com" => ("Google Workspace", "workspace"),
         _ => match server {
-            "gmail" => "Gmail",
-            other => other,
+            "gmail" => ("Gmail", "gmail"),
+            other => (other, other),
         },
-    }
-    .to_string()
+    };
+    (title.to_string(), product.to_string())
 }
 
-/// Turn an `input_required` result into the responses and state for the retry
-/// request, asking the user to answer any form elicitations.
-async fn resolve_input_required(
-    server_title: &str,
-    tool: &str,
-    result: InputRequiredResult,
-    approval: Option<&dyn ToolApprovalHandler>,
-) -> Result<(Option<InputResponses>, Option<String>)> {
-    let request_state = result.request_state;
-    let Some(requests) = result.input_requests else {
-        return Ok((None, request_state));
-    };
-    if requests.is_empty() {
-        return Ok((None, request_state));
-    }
+/// rmcp client handler bound to one chat turn's approval handler.
+///
+/// rmcp invokes [`ClientHandler::create_elicitation`] from the `tools/call`
+/// future, so it runs inline in the caller's task and sees the `CURRENT_TOOL`
+/// task-local set by [`McpClient::call_tool`].
+struct HqClientHandler {
+    config: ClientConfig,
+    title: String,
+    product: String,
+    approval: Option<Arc<dyn ToolApprovalHandler>>,
+}
 
-    let mut responses = InputResponses::new();
-    for (key, request) in requests {
-        let response = match request {
-            InputRequest::Elicitation(elicitation) => {
-                elicit_response(server_title, tool, elicitation.params, approval).await?
-            }
-            InputRequest::CreateMessage(_) => {
-                bail!("MCP tool '{tool}' requested sampling input, which hq does not support");
-            }
-            InputRequest::ListRoots(_) => {
-                bail!("MCP tool '{tool}' requested roots input, which hq does not support");
-            }
-            _ => bail!("MCP tool '{tool}' requested an unsupported input request"),
+impl HqClientHandler {
+    /// Answer one `elicitation/create` request through the turn's approval
+    /// handler.
+    async fn answer_elicitation(&self, params: ElicitRequestParams) -> ElicitResult {
+        let ElicitRequestParams::FormElicitationParams {
+            message,
+            requested_schema,
+            ..
+        } = params
+        else {
+            // URL-mode elicitation needs a browser flow hq does not implement.
+            return ElicitResult::new(ElicitationAction::Decline);
         };
-        responses.insert(key, response);
-    }
 
-    Ok((Some(responses), request_state))
+        let Some(form) = form_elicitation(&message, &requested_schema) else {
+            tracing::warn!(
+                "MCP server '{}' requested a form elicitation without a selectable choice; declining",
+                self.title
+            );
+            return ElicitResult::new(ElicitationAction::Decline);
+        };
+
+        let tool = CURRENT_TOOL.try_with(Clone::clone).unwrap_or_default();
+        let response = match &self.approval {
+            Some(handler) => {
+                handler
+                    .request_elicitation(ElicitationRequest {
+                        server: self.title.clone(),
+                        product: self.product.clone(),
+                        tool,
+                        message: message.clone(),
+                        title: form.title.clone(),
+                        choices: form.choices.clone(),
+                    })
+                    .await
+            }
+            None => {
+                tracing::warn!(
+                    "MCP server '{}' requested user approval, but no approval handler is available",
+                    self.title
+                );
+                ElicitationResponse::Cancelled
+            }
+        };
+
+        match response {
+            ElicitationResponse::Choice(choice)
+                if form.choices.iter().any(|c| c.value == choice) =>
+            {
+                let mut content = Map::new();
+                content.insert(form.field, Value::String(choice));
+                ElicitResult::new(ElicitationAction::Accept).with_content(Value::Object(content))
+            }
+            ElicitationResponse::Choice(_) => {
+                tracing::warn!(
+                    "MCP server '{}' elicitation returned a choice the server did not offer; declining",
+                    self.title
+                );
+                ElicitResult::new(ElicitationAction::Decline)
+            }
+            ElicitationResponse::Cancelled => ElicitResult::new(ElicitationAction::Cancel),
+        }
+    }
 }
 
-/// Answer one `elicitation/create` request, returning the serialized
-/// [`ElicitResult`] to send back in `inputResponses`.
-async fn elicit_response(
-    server_title: &str,
-    tool: &str,
-    params: ElicitRequestParams,
-    approval: Option<&dyn ToolApprovalHandler>,
-) -> Result<Value> {
-    let ElicitRequestParams::FormElicitationParams {
-        message,
-        requested_schema,
-        ..
-    } = params
-    else {
-        // URL-mode elicitation needs a browser flow hq does not implement.
-        return Ok(serde_json::to_value(ElicitResult::new(
-            ElicitationAction::Decline,
-        ))?);
-    };
+#[allow(deprecated)]
+impl ClientHandler for HqClientHandler {
+    fn get_info(&self) -> ClientConfig {
+        self.config.clone()
+    }
 
-    let Some(form) = form_elicitation(&message, &requested_schema) else {
-        tracing::warn!(
-            "MCP tool '{tool}' requested a form elicitation without a selectable choice; declining"
-        );
-        return Ok(serde_json::to_value(ElicitResult::new(
-            ElicitationAction::Decline,
-        ))?);
-    };
+    async fn create_elicitation(
+        &self,
+        request: ElicitRequestParams,
+        _context: RequestContext<RoleClient>,
+    ) -> Result<ElicitResult, ErrorData> {
+        Ok(self.answer_elicitation(request).await)
+    }
 
-    let response = match approval {
-        Some(handler) => {
-            handler
-                .request_elicitation(ElicitationRequest {
-                    server: server_title.to_string(),
-                    tool: tool.to_string(),
-                    message: message.clone(),
-                    title: form.title.clone(),
-                    field: form.field.clone(),
-                    choices: form.choices.clone(),
-                })
-                .await
-        }
-        None => {
-            tracing::warn!(
-                "MCP tool '{tool}' requested user approval, but no approval handler is available"
-            );
-            ElicitationResponse::Cancelled
-        }
-    };
+    async fn create_message(
+        &self,
+        _params: CreateMessageRequestParams,
+        _context: RequestContext<RoleClient>,
+    ) -> Result<CreateMessageResult, ErrorData> {
+        Err(ErrorData::invalid_request(
+            "MCP sampling is not supported by hq",
+            None,
+        ))
+    }
 
-    let result = match response {
-        ElicitationResponse::Choice(choice) if form.choices.iter().any(|c| c.value == choice) => {
-            let mut content = Map::new();
-            content.insert(form.field, Value::String(choice));
-            ElicitResult::new(ElicitationAction::Accept).with_content(Value::Object(content))
-        }
-        ElicitationResponse::Choice(_) => {
-            tracing::warn!(
-                "MCP tool '{tool}' elicitation returned a choice the server did not offer; declining"
-            );
-            ElicitResult::new(ElicitationAction::Decline)
-        }
-        ElicitationResponse::Cancelled => ElicitResult::new(ElicitationAction::Cancel),
-    };
-    Ok(serde_json::to_value(result)?)
+    async fn list_roots(
+        &self,
+        _context: RequestContext<RoleClient>,
+    ) -> Result<ListRootsResult, ErrorData> {
+        Err(ErrorData::invalid_request(
+            "MCP roots are not supported by hq",
+            None,
+        ))
+    }
 }
 
 /// The parts of a form elicitation that the approval UI renders.
@@ -416,17 +416,29 @@ struct FormElicitation {
 /// Extract the decision field, question, and choices from an elicitation
 /// schema. Google Workspace servers put them on `approval_choice`.
 fn form_elicitation(message: &str, schema: &ElicitationSchema) -> Option<FormElicitation> {
-    let (field, definition) = schema
+    // Prefer `approval_choice` when it is selectable, otherwise fall back to
+    // the first selectable enum property.
+    let (field, title, choices) = schema
         .properties
         .get_key_value("approval_choice")
+        .and_then(|(name, definition)| {
+            enum_choices(definition).map(|(title, choices)| (name, title, choices))
+        })
         .or_else(|| {
-            schema
-                .properties
-                .iter()
-                .find(|(_, definition)| enum_choices(definition).is_some())
+            schema.properties.iter().find_map(|(name, definition)| {
+                enum_choices(definition).map(|(title, choices)| (name, title, choices))
+            })
         })?;
-    let (title, choices) = enum_choices(definition)?;
     if choices.is_empty() {
+        return None;
+    }
+    // hq only renders the single decision field. If the schema requires any
+    // other field, accepting would send an incomplete response.
+    if let Some(required) = &schema.required
+        && required
+            .iter()
+            .any(|required_field| required_field != field)
+    {
         return None;
     }
     let title = if title.trim().is_empty() {
@@ -528,11 +540,12 @@ fn format_tool_result(result: CallToolResult) -> String {
     }
 }
 
-/// Connects to the Gmail MCP server on demand and caches the connection.
+/// Connects to the Gmail MCP server and caches the pieces that outlive a
+/// single chat turn: the OAuth access token, the advertised tool list, and the
+/// last connection failure.
 ///
-/// Connections are created lazily so server startup stays cheap, and are
-/// refreshed periodically because the Gmail access token embedded in the
-/// transport header expires.
+/// Each chat turn gets its own lazily opened [`McpClient`] so the connection's
+/// client handler carries that turn's approval handler.
 pub struct McpManager {
     /// `None` when the Gmail MCP env vars are not all configured.
     server: Option<GmailMcpServer>,
@@ -542,27 +555,37 @@ pub struct McpManager {
 
 #[derive(Default)]
 struct CacheState {
-    client: Option<CachedClient>,
+    token: Option<CachedToken>,
+    definitions: Option<CachedDefinitions>,
     last_failure: Option<(Instant, String)>,
 }
 
-struct CachedClient {
-    client: McpClient,
-    definitions: Vec<McpToolDefinition>,
-    connected_at: Instant,
+struct CachedToken {
+    access_token: String,
+    expires_at: Instant,
 }
 
-/// Refresh a connection before its one-hour Gmail access token expires.
-const CLIENT_TTL: Duration = Duration::from_secs(45 * 60);
+struct CachedDefinitions {
+    definitions: Vec<McpToolDefinition>,
+    fetched_at: Instant,
+}
+
+/// Refresh the Gmail access token this long before it expires.
+const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(10 * 60);
+
+/// How long a listed tool set is reused before re-listing.
+const DEFINITIONS_TTL: Duration = Duration::from_secs(45 * 60);
 
 /// Bound connecting and listing tools so a down MCP server cannot stall a chat
-/// turn.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// turn. Covers rmcp's 10-second `server/discover` probe plus a legacy
+/// `initialize` handshake.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Don't hammer a down MCP server on every chat turn.
 const FAILURE_BACKOFF: Duration = Duration::from_secs(60);
 
-/// Bound a single MCP tool call so a stuck server cannot hang a chat turn.
+/// Bound each MCP HTTP request (one MRTR round) so a stuck server cannot hang
+/// a chat turn. The user's approval wait between rounds is not bounded.
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 impl McpManager {
@@ -581,7 +604,7 @@ impl McpManager {
         }
     }
 
-    /// Resolve the Gmail MCP tools.
+    /// Resolve the Gmail MCP tools for one chat turn.
     ///
     /// Returns no tools when the MCP server is not configured. A failed
     /// connection is logged and yields no tools so a transient MCP failure
@@ -591,15 +614,21 @@ impl McpManager {
     /// (background loops, evals), elicitation prompts are cancelled and the
     /// server denies the action.
     pub async fn tools(
-        &self,
+        self: &Arc<Self>,
         approval: Option<Arc<dyn ToolApprovalHandler>>,
     ) -> Vec<BoxedToolCall> {
         if self.server.is_none() {
             return Vec::new();
         }
 
-        let (client, definitions) = match self.tools_for().await {
-            Ok(tools) => tools,
+        let session = Arc::new(McpSession {
+            manager: Arc::clone(self),
+            approval,
+            client: OnceCell::new(),
+        });
+
+        let definitions = match self.definitions(&session).await {
+            Ok(definitions) => definitions,
             Err(error) => {
                 tracing::error!(
                     "MCP server '{}' is unavailable: {error:#}",
@@ -611,76 +640,154 @@ impl McpManager {
 
         definitions
             .into_iter()
-            .map(|definition| {
-                Box::new(McpTool::new(client.clone(), definition, approval.clone()))
-                    as BoxedToolCall
-            })
+            .map(|definition| Box::new(McpTool::new(session.clone(), definition)) as BoxedToolCall)
             .collect()
     }
 
-    /// The cached client and tool definitions, connecting and listing tools if
-    /// the cache is empty or stale.
-    async fn tools_for(&self) -> Result<(McpClient, Vec<McpToolDefinition>)> {
+    /// The cached tool definitions, listing them through the turn's session
+    /// when the cache is cold or stale.
+    async fn definitions(&self, session: &McpSession) -> Result<Vec<McpToolDefinition>> {
+        {
+            let cache = self.cache.lock().await;
+            if let Some(cached) = &cache.definitions
+                && cached.fetched_at.elapsed() < DEFINITIONS_TTL
+            {
+                return Ok(cached.definitions.clone());
+            }
+        }
+
+        let client = session.client().await?;
+        let definitions = match tokio::time::timeout(CONNECT_TIMEOUT, client.list_tools()).await {
+            Ok(result) => result?,
+            Err(_) => bail!(
+                "timed out listing tools from MCP server '{}'",
+                GmailMcpServer::NAME
+            ),
+        };
+        let mut cache = self.cache.lock().await;
+        cache.definitions = Some(CachedDefinitions {
+            definitions: definitions.clone(),
+            fetched_at: Instant::now(),
+        });
+        Ok(definitions)
+    }
+
+    /// Open a connection for `approval`'s chat turn.
+    async fn connect(&self, approval: Option<Arc<dyn ToolApprovalHandler>>) -> Result<McpClient> {
         let Some(server) = self.server.as_ref() else {
             bail!("Gmail MCP is not configured");
         };
-
-        {
-            let cache = self.cache.lock().await;
-            if let Some(cached) = cache.client.as_ref()
-                && cached.connected_at.elapsed() < CLIENT_TTL
-            {
-                return Ok((cached.client.clone(), cached.definitions.clone()));
-            }
-            if let Some((failed_at, error)) = &cache.last_failure
-                && failed_at.elapsed() < FAILURE_BACKOFF
-            {
-                bail!(
-                    "MCP server '{}' is unavailable (last attempt failed: {error})",
-                    GmailMcpServer::NAME
-                );
-            }
+        if let Some(error) = self.backoff_error().await {
+            bail!("{error}");
         }
 
-        let result = match tokio::time::timeout(CONNECT_TIMEOUT, async {
-            let client = server.connect(&self.db).await?;
-            let definitions = client.list_tools().await?;
-            Ok::<_, anyhow::Error>((client, definitions))
+        let result = tokio::time::timeout(CONNECT_TIMEOUT, async {
+            let token = self.access_token().await?;
+            McpClient::connect(
+                GmailMcpServer::NAME,
+                McpTransport::StreamableHttp {
+                    url: server.url.clone(),
+                    auth_token: Some(token),
+                },
+                approval,
+            )
+            .await
         })
-        .await
-        {
-            Ok(Ok(value)) => Ok(value),
-            Ok(Err(error)) => Err(error),
-            Err(_) => Err(anyhow!(
-                "timed out connecting to MCP server '{}'",
-                GmailMcpServer::NAME
-            )),
-        };
+        .await;
 
         match result {
-            Ok((client, definitions)) => {
-                let mut cache = self.cache.lock().await;
-                cache.last_failure = None;
-                cache.client = Some(CachedClient {
-                    client: client.clone(),
-                    definitions: definitions.clone(),
-                    connected_at: Instant::now(),
-                });
-                Ok((client, definitions))
+            Ok(Ok(client)) => {
+                self.cache.lock().await.last_failure = None;
+                Ok(client)
             }
-            Err(error) => {
-                let mut cache = self.cache.lock().await;
-                let has_fresh_client = cache
-                    .client
-                    .as_ref()
-                    .is_some_and(|cached| cached.connected_at.elapsed() < CLIENT_TTL);
-                if !has_fresh_client {
-                    cache.client = None;
-                    cache.last_failure = Some((Instant::now(), format!("{error:#}")));
-                }
+            Ok(Err(error)) => {
+                self.record_failure(&error).await;
+                Err(error)
+            }
+            Err(_) => {
+                let error = anyhow!(
+                    "timed out connecting to MCP server '{}'",
+                    GmailMcpServer::NAME
+                );
+                self.record_failure(&error).await;
                 Err(error)
             }
         }
+    }
+
+    /// The cached OAuth access token, refreshing it when it is missing or
+    /// close to expiry.
+    async fn access_token(&self) -> Result<String> {
+        {
+            let cache = self.cache.lock().await;
+            if let Some(token) = &cache.token
+                && Instant::now() < token.expires_at
+            {
+                return Ok(token.access_token.clone());
+            }
+        }
+
+        let Some(server) = self.server.as_ref() else {
+            bail!("Gmail MCP is not configured");
+        };
+        let refresh_token = find_gmail_mcp_refresh_token(&self.db).await?;
+        let token =
+            refresh_access_token(&server.client_id, &server.client_secret, &refresh_token).await?;
+        let expires_at = Instant::now()
+            + Duration::from_secs(token.expires_in).saturating_sub(TOKEN_REFRESH_MARGIN);
+        let access_token = token.access_token;
+        self.cache.lock().await.token = Some(CachedToken {
+            access_token: access_token.clone(),
+            expires_at,
+        });
+        Ok(access_token)
+    }
+
+    /// The error to report while a recent connection failure is still within
+    /// [`FAILURE_BACKOFF`].
+    async fn backoff_error(&self) -> Option<String> {
+        let cache = self.cache.lock().await;
+        cache.last_failure.as_ref().and_then(|(failed_at, error)| {
+            (failed_at.elapsed() < FAILURE_BACKOFF).then(|| {
+                format!(
+                    "MCP server '{}' is unavailable (last attempt failed: {error})",
+                    GmailMcpServer::NAME
+                )
+            })
+        })
+    }
+
+    async fn record_failure(&self, error: &anyhow::Error) {
+        self.cache.lock().await.last_failure = Some((Instant::now(), format!("{error:#}")));
+    }
+}
+
+/// One chat turn's lazily connected MCP client.
+///
+/// Every MCP tool offered in the turn shares this session so they reuse a
+/// single connection, and the connection is bound to the turn's approval
+/// handler. The connection opens on the first MCP tool call, so a turn that
+/// never calls an MCP tool pays nothing.
+pub(crate) struct McpSession {
+    manager: Arc<McpManager>,
+    approval: Option<Arc<dyn ToolApprovalHandler>>,
+    client: OnceCell<McpClient>,
+}
+
+impl McpSession {
+    fn server_name(&self) -> &'static str {
+        GmailMcpServer::NAME
+    }
+
+    async fn client(&self) -> Result<&McpClient> {
+        self.client
+            .get_or_try_init(|| self.manager.connect(self.approval.clone()))
+            .await
+    }
+
+    async fn call_tool(&self, name: &str, arguments: Value) -> Result<String> {
+        let client = self.client().await?;
+        client.call_tool(name, arguments).await
     }
 }
 
@@ -712,6 +819,15 @@ mod tests {
     }
 
     #[test]
+    fn keeps_non_text_content_as_json() {
+        let image = ContentBlock::image("abc", "image/png");
+        let result = CallToolResult::success(vec![image]);
+        let output = format_tool_result(result);
+        assert!(output.contains("\"type\":\"image\""));
+        assert!(output.contains("\"data\":\"abc\""));
+    }
+
+    #[test]
     fn falls_back_to_structured_content() {
         let mut result = CallToolResult::success(Vec::new());
         result.structured_content = Some(json!({ "ok": true }));
@@ -719,24 +835,19 @@ mod tests {
     }
 
     #[test]
-    fn keeps_non_text_content_as_json() {
-        let result = CallToolResult::success(vec![ContentBlock::image("abc", "image/png")]);
-        let output = format_tool_result(result);
-        assert!(output.contains("\"type\":\"image\""));
-        assert!(output.contains("\"data\":\"abc\""));
-    }
-
-    #[test]
-    fn maps_google_hosts_to_product_names() {
+    fn maps_google_hosts_to_product_identities() {
         assert_eq!(
-            server_title("gmail", "https://gmailmcp.googleapis.com/mcp/v1"),
-            "Gmail"
+            server_identity("gmail", "https://gmailmcp.googleapis.com/mcp/v1"),
+            ("Gmail".to_string(), "gmail".to_string())
         );
         assert_eq!(
-            server_title("calendar", "https://calendarmcp.googleapis.com/mcp/v1"),
-            "Google Calendar"
+            server_identity("calendar", "https://calendarmcp.googleapis.com/mcp/v1"),
+            ("Google Calendar".to_string(), "calendar".to_string())
         );
-        assert_eq!(server_title("custom", "https://example.com/mcp"), "custom");
+        assert_eq!(
+            server_identity("custom", "https://example.com/mcp"),
+            ("custom".to_string(), "custom".to_string())
+        );
     }
 
     #[test]
@@ -746,65 +857,48 @@ mod tests {
         assert_eq!(value["elicitation"], json!({ "form": {} }));
     }
 
-    fn google_elicitation_result() -> InputRequiredResult {
-        let value = json!({
-            "resultType": "input_required",
-            "inputRequests": {
-                "approval_choice": {
-                    "method": "elicitation/create",
-                    "params": {
-                        "mode": "form",
-                        "message": "**Architecture Review**  \nTue, Oct 20 · 10:00 - 10:30 AM PDT",
-                        "requestedSchema": {
-                            "type": "object",
-                            "required": ["approval_choice"],
-                            "properties": {
-                                "approval_choice": {
-                                    "type": "string",
-                                    "title": "Allow hq to use send_message for these recipients?",
-                                    "enum": [
-                                        "ALLOW_ONCE",
-                                        "ALLOW_AUDIENCE_ALWAYS",
-                                        "ALLOW_TOOL_ALWAYS",
-                                        "DENY_ONCE"
-                                    ],
-                                    "enumNames": [
-                                        "Allow once",
-                                        "Always allow for these recipients",
-                                        "Always allow this tool",
-                                        "Don't allow"
-                                    ]
-                                }
-                            }
-                        }
+    fn google_elicitation_params() -> ElicitRequestParams {
+        serde_json::from_value(json!({
+            "mode": "form",
+            "message": "**Architecture Review**  \nTue, Oct 20 · 10:00 - 10:30 AM PDT",
+            "requestedSchema": {
+                "type": "object",
+                "required": ["approval_choice"],
+                "properties": {
+                    "approval_choice": {
+                        "type": "string",
+                        "title": "Allow hq to use send_message for these recipients?",
+                        "enum": [
+                            "ALLOW_ONCE",
+                            "ALLOW_AUDIENCE_ALWAYS",
+                            "ALLOW_TOOL_ALWAYS",
+                            "DENY_ONCE"
+                        ],
+                        "enumNames": [
+                            "Allow once",
+                            "Always allow for these recipients",
+                            "Always allow this tool",
+                            "Don't allow"
+                        ]
                     }
                 }
-            },
-            "requestState": "{\"elicitationId\":\"abc\",\"requestBinding\":\"def\"}"
-        });
-        serde_json::from_value(value).expect("valid input_required result")
+            }
+        }))
+        .expect("valid form elicitation params")
     }
 
     #[test]
     fn extracts_google_form_elicitation() {
-        let result = google_elicitation_result();
-        let requests = result.input_requests.expect("input requests");
-        let InputRequest::Elicitation(request) = requests
-            .get("approval_choice")
-            .expect("approval_choice request")
-        else {
-            panic!("expected an elicitation request");
-        };
         let ElicitRequestParams::FormElicitationParams {
             message,
             requested_schema,
             ..
-        } = &request.params
+        } = google_elicitation_params()
         else {
             panic!("expected a form elicitation");
         };
 
-        let form = form_elicitation(message, requested_schema).expect("renderable form");
+        let form = form_elicitation(&message, &requested_schema).expect("renderable form");
         assert_eq!(form.field, "approval_choice");
         assert_eq!(
             form.title,
@@ -843,6 +937,47 @@ mod tests {
         assert_eq!(form.choices[1].label, "Don't allow");
     }
 
+    #[test]
+    fn falls_back_when_approval_choice_is_not_an_enum() {
+        let schema: ElicitationSchema = serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                "approval_choice": { "type": "boolean" },
+                "decision": {
+                    "type": "string",
+                    "oneOf": [
+                        { "const": "ALLOW_ONCE", "title": "Allow once" },
+                        { "const": "DENY_ONCE", "title": "Don't allow" }
+                    ]
+                }
+            }
+        }))
+        .expect("valid elicitation schema");
+
+        let form = form_elicitation("message", &schema).expect("renderable form");
+        assert_eq!(form.field, "decision");
+        assert_eq!(form.choices.len(), 2);
+    }
+
+    #[test]
+    fn declines_a_form_with_other_required_fields() {
+        let schema: ElicitationSchema = serde_json::from_value(json!({
+            "type": "object",
+            "required": ["approval_choice", "reason"],
+            "properties": {
+                "approval_choice": {
+                    "type": "string",
+                    "enum": ["ALLOW_ONCE", "DENY_ONCE"],
+                    "enumNames": ["Allow once", "Don't allow"]
+                },
+                "reason": { "type": "string" }
+            }
+        }))
+        .expect("valid elicitation schema");
+
+        assert!(form_elicitation("message", &schema).is_none());
+    }
+
     struct ChoiceHandler(ElicitationResponse);
 
     #[async_trait::async_trait]
@@ -856,62 +991,74 @@ mod tests {
 
         async fn request_elicitation(&self, request: ElicitationRequest) -> ElicitationResponse {
             assert_eq!(request.server, "Gmail");
+            assert_eq!(request.product, "gmail");
             assert_eq!(request.tool, "send_message");
-            assert_eq!(request.field, "approval_choice");
             assert_eq!(request.choices.len(), 4);
             self.0.clone()
         }
     }
 
+    fn client_handler(approval: Option<Arc<dyn ToolApprovalHandler>>) -> HqClientHandler {
+        HqClientHandler {
+            config: ClientConfig::default(),
+            title: "Gmail".to_string(),
+            product: "gmail".to_string(),
+            approval,
+        }
+    }
+
     #[tokio::test]
-    async fn accepts_the_selected_choice_on_retry() {
-        let result = google_elicitation_result();
-        let handler = ChoiceHandler(ElicitationResponse::Choice("ALLOW_ONCE".to_string()));
-        let (responses, state) =
-            resolve_input_required("Gmail", "send_message", result, Some(&handler))
-                .await
-                .expect("resolve input required");
+    async fn accepts_the_selected_choice() {
+        let handler = client_handler(Some(Arc::new(ChoiceHandler(ElicitationResponse::Choice(
+            "ALLOW_ONCE".to_string(),
+        )))));
+        let result = CURRENT_TOOL
+            .scope(
+                "send_message".to_string(),
+                handler.answer_elicitation(google_elicitation_params()),
+            )
+            .await;
 
         assert_eq!(
-            state.as_deref(),
-            Some("{\"elicitationId\":\"abc\",\"requestBinding\":\"def\"}")
-        );
-        let responses = responses.expect("input responses");
-        assert_eq!(
-            responses.get("approval_choice").unwrap()["action"],
-            json!("accept")
-        );
-        assert_eq!(
-            responses.get("approval_choice").unwrap()["content"]["approval_choice"],
-            json!("ALLOW_ONCE")
+            serde_json::to_value(&result).unwrap(),
+            json!({
+                "action": "accept",
+                "content": { "approval_choice": "ALLOW_ONCE" }
+            })
         );
     }
 
     #[tokio::test]
     async fn sends_cancel_when_the_prompt_is_cancelled() {
-        let result = google_elicitation_result();
-        let handler = ChoiceHandler(ElicitationResponse::Cancelled);
-        let (responses, _) =
-            resolve_input_required("Gmail", "send_message", result, Some(&handler))
-                .await
-                .expect("resolve input required");
-        let responses = responses.expect("input responses");
+        let handler = client_handler(Some(Arc::new(ChoiceHandler(
+            ElicitationResponse::Cancelled,
+        ))));
+        let result = CURRENT_TOOL
+            .scope(
+                "send_message".to_string(),
+                handler.answer_elicitation(google_elicitation_params()),
+            )
+            .await;
+
         assert_eq!(
-            responses.get("approval_choice").unwrap()["action"],
-            json!("cancel")
+            serde_json::to_value(&result).unwrap(),
+            json!({ "action": "cancel" })
         );
     }
 
     #[tokio::test]
     async fn cancels_when_no_approval_handler_is_available() {
-        let result = google_elicitation_result();
-        let (responses, _) = resolve_input_required("Gmail", "send_message", result, None)
-            .await
-            .expect("resolve input required");
-        let responses = responses.expect("input responses");
+        let handler = client_handler(None);
+        let result = CURRENT_TOOL
+            .scope(
+                "send_message".to_string(),
+                handler.answer_elicitation(google_elicitation_params()),
+            )
+            .await;
+
         assert_eq!(
-            responses.get("approval_choice").unwrap()["action"],
-            json!("cancel")
+            serde_json::to_value(&result).unwrap(),
+            json!({ "action": "cancel" })
         );
     }
 }

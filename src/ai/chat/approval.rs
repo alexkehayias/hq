@@ -81,14 +81,14 @@ impl ToolApproval {
 pub struct ElicitationRequest {
     /// Product or server name shown to the user, e.g. `Gmail`.
     pub server: String,
+    /// Stable icon key for the server, e.g. `gmail`.
+    pub product: String,
     /// The tool the server wants to run, e.g. `send_message`.
     pub tool: String,
     /// Markdown preview or question supplied by the server.
     pub message: String,
     /// Localized question to display above the choices.
     pub title: String,
-    /// Form field the chosen value belongs to, e.g. `approval_choice`.
-    pub field: String,
     /// Choices in the order the server returned them.
     pub choices: Vec<ElicitationChoice>,
 }

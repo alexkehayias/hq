@@ -237,12 +237,16 @@ latest schema.
   server logs an error and the turn continues without its tools.
 - Google Workspace MCP servers pause sensitive tool calls for user approval
   with stateless **form elicitation** on `/mcp/v1` (`InputRequiredResult`).
-  `McpClient::call_tool` advertises `elicitation.form`, drives the
-  `input_required` retry loop (`requestState` + `inputResponses`), and routes
-  each approval form through the same `ToolApprovalHandler` as middleware
-  approvals — `ApiApprovalHandler` publishes it on the session stream and the
-  web UI renders it with `<approval-prompt>`. Background loops pass no handler,
-  so elicitations are cancelled and the server denies the action.
+  `McpClient::connect` advertises `elicitation.form`, rmcp drives the
+  `input_required` retry loop (`requestState` + `inputResponses`) through the
+  client's `ClientHandler`, and each approval form is routed through the same
+  `ToolApprovalHandler` as middleware approvals — `ApiApprovalHandler`
+  publishes it on the session stream and the web UI renders it with
+  `<approval-prompt>`. Each chat turn opens its own lazily connected
+  `McpClient` (bound to that turn's approval handler) while `McpManager` caches
+  the OAuth access token, tool definitions, and failure backoff. Background
+  loops pass no handler, so elicitations are cancelled and the server denies
+  the action.
 
 ### API Server (`crates/api/src/`)
 Routes built with Axum:
